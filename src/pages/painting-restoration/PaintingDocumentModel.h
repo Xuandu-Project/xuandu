@@ -1,0 +1,165 @@
+#pragma once
+
+#include <QString>
+#include <QStringList>
+
+#include <array>
+#include <memory>
+#include <unordered_set>
+#include <vector>
+
+#include "core/imaging/CloneStampEngine.h"
+#include "core/imaging/ColorRangeEngine.h"
+#include "core/imaging/ImageLoader.h"
+#include "core/imaging/ImageSurface.h"
+#include "core/imaging/SelectionMask.h"
+#include "pages/painting-restoration/PaintingTypes.h"
+
+namespace xuandu {
+
+inline constexpr int kDefaultBlankCanvasWidth = 1600;
+inline constexpr int kDefaultBlankCanvasHeight = 1200;
+
+struct PaintingLayerRecord {
+  QString id;
+  QString groupId;
+  PaintingLayerKind kind = PaintingLayerKind::Image;
+  QString name;
+  QString sourcePath;
+  int width = kDefaultBlankCanvasWidth;
+  int height = kDefaultBlankCanvasHeight;
+  int offsetX = 0;  // Non-destructive top-left X of `surface` in canvas coordinates
+  int offsetY = 0;  // Non-destructive top-left Y of `surface` in canvas coordinates
+  std::shared_ptr<const ImageSurface> surface;
+};
+
+struct FloatingSelectionState {
+  QString layerId;
+  QRect baseRect;   // Canvas-space rect where floating pixels were lifted
+  int offsetX = 0;  // Cumulative translation since lifted
+  int offsetY = 0;
+  QImage pixels;    // Uncropped premultiplied ARGB32 (size == baseRect.size())
+
+  bool isActive() const { return !layerId.isEmpty() && !pixels.isNull() && !baseRect.isEmpty(); }
+  QRect currentRect() const { return baseRect.translated(offsetX, offsetY); }
+};
+
+struct PaintingGroupRecord {
+  QString id;
+  QString label;
+  std::vector<PaintingLayerRecord> layers;
+};
+
+struct LayerSelectionModifiers {
+  bool additive = false;  // Ctrl+Click
+  bool range = false;     // Shift+Click
+};
+
+struct PaintingSelectionState {
+  std::vector<QString> selectedLayerIds;
+  QString selectedGroupId;
+  QString anchorLayerId;
+};
+
+struct PaintingDocumentSnapshot {
+  std::vector<PaintingGroupRecord> groups;
+  PaintingSelectionState selection;
+  std::shared_ptr<const SelectionMask> selectionMask;
+  FloatingSelectionState floatingSelection;
+};
+
+// Pure Photoshop-style naming helpers
+QString makeSequentialName(const QString& prefix, const std::unordered_set<QString>& existingNames);
+QString makeDuplicateName(const QString& originalName, const std::unordered_set<QString>& existingNames);
+
+// Pure Photoshop-style document model managing groups, layers, multi-selection, and Undo/Redo.
+// Zero Qt Widgets dependency.
+class PaintingDocumentModel {
+ public:
+  PaintingDocumentModel();
+
+  const std::vector<PaintingGroupRecord>& groups() const { return present_.groups; }
+  const PaintingSelectionState& selection() const { return present_.selection; }
+  std::shared_ptr<const SelectionMask> selectionMask() const { return present_.selectionMask; }
+  bool hasPixelSelection() const {
+    return present_.selectionMask != nullptr && !present_.selectionMask->isEmpty();
+  }
+  const FloatingSelectionState& floatingSelection() const { return present_.floatingSelection; }
+  bool hasFloatingSelection() const { return present_.floatingSelection.isActive(); }
+
+  int layerCount() const;
+  int groupCount() const { return static_cast<int>(present_.groups.size()); }
+  bool canDuplicateSelection() const;
+  bool canUndo() const { return !undoStack_.empty(); }
+  bool canRedo() const { return !redoStack_.empty(); }
+
+  const PaintingLayerRecord* activeLayer() const;
+  const PaintingLayerRecord* findLayerById(const QString& layerId) const;
+  const PaintingGroupRecord* findGroupById(const QString& groupId) const;
+
+  // Photoshop core operations (each pushes an undoable snapshot)
+  const PaintingLayerRecord* createNewLayer();
+  bool duplicateSelection();
+  const PaintingGroupRecord* createNewGroup(bool groupSelectedLayers = false);
+  bool moveLayers(
+      const std::vector<QString>& layerIds,
+      const QString& targetGroupId,
+      int targetIndex);
+  bool deleteLayers(const std::vector<QString>& layerIds);
+  int appendImageLayers(const std::vector<ImageLoadResult>& loadedResults);
+  bool commitLayerImage(const QString& layerId, QImage updatedImage);
+  bool commitLayerPatch(const QString& layerId, const CloneStrokePatch& patch);
+
+  // Photoshop Lasso / pixel selection operations (each pushes an undoable snapshot)
+  bool applyLassoPolygon(
+      const std::vector<QPointF>& points,
+      LassoSelectionMode mode,
+      bool antiAlias,
+      int featherPx);
+  bool applyColorRangeSelection(const ColorRangeParams& params);
+  bool selectAllSelection();
+  bool clearPixelSelection();
+  bool invertPixelSelection();
+  bool translatePixelSelection(int dx, int dy);
+  bool transformPixelSelection(const std::array<QPointF, 4>& destQuad);
+  bool clearSelectedPixels();
+  const PaintingLayerRecord* layerViaSelection(bool cutFromSource);
+
+  // Photoshop Move Tool operations (move layer or selected pixels, Alt-duplicate, canvas alignment)
+  bool moveActiveContent(int dx, int dy, bool duplicate = false);
+  bool alignActiveContent(MoveAlignMode mode);
+  QRect activeContentBounds() const;
+
+  // Clone Stamp sampling & non-destructive underlay compositing
+  QImage buildLayerTargetImage(const QString& layerId) const;
+  QImage buildCloneSourceImage(CloneSampleMode sampleMode) const;
+  QImage buildUnderlayImage() const;
+
+  // Photoshop selection operations (Click / Ctrl+Click / Shift+Click / Group header click)
+  void selectLayer(const QString& layerId, LayerSelectionModifiers modifiers = {});
+  void selectGroup(const QString& groupId);
+
+  // History navigation
+  bool undo();
+  bool redo();
+
+  // Converts current groups into lightweight UI items for LayerTrackPanel
+  std::vector<TrackGroupUiItem> toTrackGroupUiItems() const;
+
+ private:
+  void commitState(PaintingDocumentSnapshot nextState);
+  std::unordered_set<QString> collectLayerNames(const PaintingDocumentSnapshot& state) const;
+  std::unordered_set<QString> collectGroupNames(const PaintingDocumentSnapshot& state) const;
+  std::vector<QString> orderedLayerIds(const PaintingDocumentSnapshot& state) const;
+  QSize resolveNewLayerDimensions(const PaintingDocumentSnapshot& state) const;
+  std::size_t findGroupIndexForLayer(
+      const PaintingDocumentSnapshot& state,
+      const QString& layerId) const;
+  std::size_t findGroupIndex(const PaintingDocumentSnapshot& state, const QString& groupId) const;
+
+  PaintingDocumentSnapshot present_;
+  std::vector<PaintingDocumentSnapshot> undoStack_;
+  std::vector<PaintingDocumentSnapshot> redoStack_;
+};
+
+}  // namespace xuandu

@@ -1,0 +1,1318 @@
+#include "pages/painting-restoration/PaintingWorkspace.h"
+
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QHBoxLayout>
+#include <QKeySequence>
+#include <QMetaObject>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPointer>
+#include <QResizeEvent>
+#include <QShortcut>
+#include <QSplitter>
+#include <QSplitterHandle>
+#include <QThreadPool>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <functional>
+
+#include "app/AppTheme.h"
+#include "components/ImageProgressDialog.h"
+#include "core/imaging/CloneStampEngine.h"
+#include "pages/painting-restoration/PaintingLayoutMetrics.h"
+#include "pages/painting-restoration/components/ColorRangeDialog.h"
+#include "pages/painting-restoration/components/LayerTrackPanel.h"
+#include "pages/painting-restoration/components/PaintingCanvas.h"
+#include "pages/painting-restoration/components/PaintingInspector.h"
+#include "pages/painting-restoration/components/PaintingTools.h"
+
+namespace xuandu {
+
+namespace {
+
+constexpr int kTrackSplitterHandleHeight = 4;
+
+class TrackSplitterHandle : public QSplitterHandle {
+ public:
+  explicit TrackSplitterHandle(Qt::Orientation orientation, QSplitter* parent)
+      : QSplitterHandle(orientation, parent) {
+    setCursor(Qt::SizeVerCursor);
+    setToolTip(QStringLiteral("拖动调整高度（双击重置）"));
+    setAttribute(Qt::WA_Hover, true);
+  }
+
+  std::function<void()> onDoubleClick;
+
+ protected:
+  void enterEvent(QEnterEvent* event) override {
+    hovered_ = true;
+    update();
+    QSplitterHandle::enterEvent(event);
+  }
+
+  void leaveEvent(QEvent* event) override {
+    hovered_ = false;
+    update();
+    QSplitterHandle::leaveEvent(event);
+  }
+
+  void mousePressEvent(QMouseEvent* event) override {
+    if (event->button() == Qt::LeftButton) {
+      pressed_ = true;
+      update();
+    }
+    QSplitterHandle::mousePressEvent(event);
+  }
+
+  void mouseReleaseEvent(QMouseEvent* event) override {
+    pressed_ = false;
+    update();
+    QSplitterHandle::mouseReleaseEvent(event);
+  }
+
+  void mouseDoubleClickEvent(QMouseEvent* event) override {
+    if (event->button() == Qt::LeftButton && onDoubleClick) {
+      onDoubleClick();
+      event->accept();
+      return;
+    }
+    QSplitterHandle::mouseDoubleClickEvent(event);
+  }
+
+  void paintEvent(QPaintEvent* /*event*/) override {
+    QPainter painter(this);
+    painter.fillRect(rect(), QColor(theme::kColorBgWorkspace));
+    if (pressed_ || hovered_) {
+      const QColor lineColor = pressed_ ? QColor(0xb0, 0xb0, 0xb0) : QColor(0x7a, 0x7a, 0x7a);
+      const int y = (height() - 2) / 2;
+      painter.fillRect(0, y, width(), 2, lineColor);
+    }
+  }
+
+ private:
+  bool hovered_ = false;
+  bool pressed_ = false;
+};
+
+class TrackSplitter : public QSplitter {
+ public:
+  explicit TrackSplitter(QWidget* parent = nullptr) : QSplitter(Qt::Vertical, parent) {
+    setHandleWidth(kTrackSplitterHandleHeight);
+    setChildrenCollapsible(false);
+  }
+
+  std::function<void()> onResetRequested;
+
+ protected:
+  QSplitterHandle* createHandle() override {
+    auto* handle = new TrackSplitterHandle(orientation(), this);
+    handle->onDoubleClick = [this]() {
+      if (onResetRequested) {
+        onResetRequested();
+      }
+    };
+    return handle;
+  }
+};
+
+}  // namespace
+
+PaintingWorkspace::PaintingWorkspace(QWidget* parent) : QWidget(parent) {
+  setObjectName(QStringLiteral("paintingWorkspace"));
+  setAccessibleName(QStringLiteral("书画修复"));
+  setAttribute(Qt::WA_StyledBackground, true);
+
+  buildUi();
+  setupShortcuts();
+  applyStyleSheet();
+  syncMoveOptionsToUi();
+  syncLassoOptionsToUi();
+  syncCloneOptionsToUi();
+  syncSpotHealingOptionsToUi();
+  syncUiFromDocument(true);
+  applyResponsiveLayout(1280, 800);
+}
+
+PaintingWorkspace::~PaintingWorkspace() = default;
+
+void PaintingWorkspace::buildUi() {
+  auto* rootLayout = new QVBoxLayout(this);
+  rootLayout->setContentsMargins(
+      kWorkspacePadding, kWorkspacePadding, kWorkspacePadding, kWorkspacePadding);
+  rootLayout->setSpacing(0);
+
+  auto* splitter = new TrackSplitter(this);
+  splitter->setObjectName(QStringLiteral("paintingVerticalSplitter"));
+  splitter->onResetRequested = [this]() { resetTrackPanelHeight(); };
+  verticalSplitter_ = splitter;
+
+  topSection_ = new QWidget(verticalSplitter_);
+  topSection_->setObjectName(QStringLiteral("paintingTopSection"));
+  topSection_->setMinimumHeight(kMinWorkspaceTopHeight);
+
+  auto* topLayout = new QHBoxLayout(topSection_);
+  topLayout->setContentsMargins(0, 0, 0, 0);
+  topLayout->setSpacing(kWorkspaceGap);
+
+  inspector_ = new PaintingInspector(topSection_);
+  canvas_ = new PaintingCanvas(topSection_);
+  tools_ = new PaintingTools(topSection_);
+
+  topLayout->addWidget(inspector_);
+  topLayout->addWidget(canvas_, 1);
+  topLayout->addWidget(tools_);
+
+  trackPanel_ = new LayerTrackPanel(verticalSplitter_);
+
+  verticalSplitter_->addWidget(topSection_);
+  verticalSplitter_->addWidget(trackPanel_);
+  verticalSplitter_->setStretchFactor(0, 1);
+  verticalSplitter_->setStretchFactor(1, 0);
+
+  connect(verticalSplitter_, &QSplitter::splitterMoved, this, &PaintingWorkspace::handleSplitterMoved);
+
+  // Wire navigation, file import, Photoshop layer/group operations, and tool toggling
+  connect(tools_, &PaintingTools::backRequested, this, &PaintingWorkspace::backRequested);
+  connect(tools_, &PaintingTools::openFileRequested, this, &PaintingWorkspace::openFilesDialog);
+  connect(tools_, &PaintingTools::createLayerRequested, this, &PaintingWorkspace::createNewLayer);
+  connect(
+      tools_, &PaintingTools::duplicateLayerRequested, this, &PaintingWorkspace::duplicateSelection);
+  connect(tools_, &PaintingTools::createGroupRequested, this, [this]() {
+    createNewGroup(false);
+  });
+  connect(tools_, &PaintingTools::toggleMoveRequested, this, [this]() {
+    toggleTool(PaintingActiveTool::Move);
+  });
+  connect(tools_, &PaintingTools::toggleLassoRequested, this, [this]() {
+    toggleTool(PaintingActiveTool::Lasso);
+  });
+  connect(tools_, &PaintingTools::toggleCloneStampRequested, this, [this]() {
+    toggleTool(PaintingActiveTool::CloneStamp);
+  });
+  connect(tools_, &PaintingTools::toggleSpotHealingRequested, this, [this]() {
+    toggleTool(PaintingActiveTool::SpotHealing);
+  });
+
+  // Wire Inspector Move Tool options & canvas alignment -> Canvas / Document
+  connect(inspector_, &PaintingInspector::moveShowTransformChanged, this, [this](bool show) {
+    moveOptions_.showTransformControls = show;
+    canvas_->setMoveOptions(moveOptions_);
+  });
+  connect(
+      inspector_,
+      &PaintingInspector::moveAlignRequested,
+      this,
+      &PaintingWorkspace::alignActiveContent);
+
+  // Wire Inspector Lasso options & actions -> Canvas / Document
+  connect(inspector_, &PaintingInspector::lassoModeChanged, this, [this](LassoSelectionMode mode) {
+    lassoOptions_.mode = mode;
+    canvas_->setLassoOptions(lassoOptions_);
+  });
+  connect(inspector_, &PaintingInspector::lassoFeatherChanged, this, [this](int featherPx) {
+    lassoOptions_.featherPx = clampLassoFeatherPx(featherPx);
+    canvas_->setLassoOptions(lassoOptions_);
+  });
+  connect(inspector_, &PaintingInspector::lassoAntiAliasChanged, this, [this](bool antiAlias) {
+    lassoOptions_.antiAlias = antiAlias;
+    canvas_->setLassoOptions(lassoOptions_);
+  });
+  connect(
+      inspector_,
+      &PaintingInspector::lassoSelectAllRequested,
+      this,
+      &PaintingWorkspace::selectAllSelection);
+  connect(
+      inspector_,
+      &PaintingInspector::lassoInvertRequested,
+      this,
+      &PaintingWorkspace::invertSelection);
+  connect(
+      inspector_,
+      &PaintingInspector::lassoDeselectRequested,
+      this,
+      &PaintingWorkspace::deselectSelection);
+  connect(
+      inspector_,
+      &PaintingInspector::lassoClearContentRequested,
+      this,
+      &PaintingWorkspace::clearSelectedPixels);
+  connect(
+      inspector_,
+      &PaintingInspector::lassoLayerViaCopyRequested,
+      this,
+      &PaintingWorkspace::layerViaCopy);
+  connect(
+      inspector_,
+      &PaintingInspector::lassoLayerViaCutRequested,
+      this,
+      &PaintingWorkspace::layerViaCut);
+  connect(
+      inspector_,
+      &PaintingInspector::colorRangeRequested,
+      this,
+      &PaintingWorkspace::openColorRangeDialog);
+  connect(
+      inspector_,
+      &PaintingInspector::transformSelectionRequested,
+      this,
+      &PaintingWorkspace::beginSelectionTransform);
+  connect(
+      inspector_,
+      &PaintingInspector::selectionTransformModeChanged,
+      this,
+      &PaintingWorkspace::setSelectionTransformMode);
+  connect(inspector_, &PaintingInspector::selectionTransformFlipHRequested, this, [this]() {
+    if (canvas_) canvas_->flipSelectionTransformHorizontal();
+  });
+  connect(inspector_, &PaintingInspector::selectionTransformFlipVRequested, this, [this]() {
+    if (canvas_) canvas_->flipSelectionTransformVertical();
+  });
+  connect(
+      inspector_,
+      &PaintingInspector::selectionTransformRotate90Requested,
+      this,
+      [this](bool clockwise) {
+        if (canvas_) canvas_->rotateSelectionTransform90(clockwise);
+      });
+  connect(inspector_, &PaintingInspector::selectionTransformResetRequested, this, [this]() {
+    if (canvas_) canvas_->resetSelectionTransform();
+  });
+  connect(
+      inspector_,
+      &PaintingInspector::selectionTransformCommitRequested,
+      this,
+      &PaintingWorkspace::commitSelectionTransform);
+  connect(
+      inspector_,
+      &PaintingInspector::selectionTransformCancelRequested,
+      this,
+      &PaintingWorkspace::cancelSelectionTransform);
+
+  // Wire Canvas Lasso, Selection Transform & Color Range interaction -> Document
+  connect(
+      canvas_,
+      &PaintingCanvas::lassoPolygonCompleted,
+      this,
+      &PaintingWorkspace::handleLassoPolygonCompleted);
+  connect(
+      canvas_,
+      &PaintingCanvas::selectionTranslateRequested,
+      this,
+      &PaintingWorkspace::handleSelectionTranslateRequested);
+  connect(
+      canvas_,
+      &PaintingCanvas::selectionDeselectRequested,
+      this,
+      &PaintingWorkspace::deselectSelection);
+  connect(
+      canvas_,
+      &PaintingCanvas::selectionTransformCommitted,
+      this,
+      &PaintingWorkspace::handleSelectionTransformCommitted);
+  connect(canvas_, &PaintingCanvas::selectionTransformCancelled, this, [this]() {
+    if (inspector_) {
+      inspector_->setSelectionTransformState(false, SelectionTransformMode::Distort);
+    }
+  });
+  connect(
+      canvas_,
+      &PaintingCanvas::selectionTransformModeChanged,
+      this,
+      [this](SelectionTransformMode mode) {
+        if (inspector_) {
+          inspector_->setSelectionTransformState(isSelectionTransformActive(), mode);
+        }
+      });
+  connect(
+      canvas_,
+      &PaintingCanvas::moveContentCommitted,
+      this,
+      &PaintingWorkspace::moveActiveContent);
+  connect(
+      canvas_,
+      &PaintingCanvas::colorRangeSampled,
+      this,
+      [this](const QPointF& imagePoint, ColorRangeEyedropperMode mode) {
+        if (colorRangeDialog_ && colorRangeDialog_->isVisible()) {
+          colorRangeDialog_->applySampleFromImage(imagePoint, mode);
+        }
+      });
+
+  // Wire Inspector Spot Healing Brush options -> Canvas
+  connect(inspector_, &PaintingInspector::spotHealingSizeChanged, this, [this](int sizePx) {
+    spotOptions_.sizePx = clampCloneBrushSize(sizePx);
+    canvas_->setSpotHealingOptions(spotOptions_);
+  });
+  connect(inspector_, &PaintingInspector::spotHealingHardnessChanged, this, [this](int hardness) {
+    spotOptions_.hardness = std::clamp(hardness, 0, 100);
+    canvas_->setSpotHealingOptions(spotOptions_);
+  });
+  connect(
+      inspector_,
+      &PaintingInspector::spotHealingTypeChanged,
+      this,
+      [this](SpotHealingType type) {
+        spotOptions_.type = type;
+        canvas_->setSpotHealingOptions(spotOptions_);
+      });
+  connect(
+      inspector_,
+      &PaintingInspector::spotHealingSampleAllChanged,
+      this,
+      [this](bool sampleAll) {
+        spotOptions_.sampleAllLayers = sampleAll;
+        canvas_->setSpotHealingOptions(spotOptions_);
+        refreshCloneSources();
+      });
+
+  // Wire Inspector Clone Stamp options -> Canvas
+  connect(inspector_, &PaintingInspector::cloneSizeChanged, this, [this](int sizePx) {
+    cloneOptions_.sizePx = clampCloneBrushSize(sizePx);
+    canvas_->setCloneStampOptions(cloneOptions_);
+  });
+  connect(inspector_, &PaintingInspector::cloneHardnessChanged, this, [this](int hardness) {
+    cloneOptions_.hardness = std::clamp(hardness, 0, 100);
+    canvas_->setCloneStampOptions(cloneOptions_);
+  });
+  connect(inspector_, &PaintingInspector::cloneOpacityChanged, this, [this](int opacity) {
+    cloneOptions_.opacity = std::clamp(opacity, 1, 100);
+    canvas_->setCloneStampOptions(cloneOptions_);
+  });
+  connect(inspector_, &PaintingInspector::cloneFlowChanged, this, [this](int flow) {
+    cloneOptions_.flow = std::clamp(flow, 1, 100);
+    canvas_->setCloneStampOptions(cloneOptions_);
+  });
+  connect(inspector_, &PaintingInspector::cloneAlignedChanged, this, [this](bool aligned) {
+    cloneOptions_.aligned = aligned;
+    canvas_->setCloneStampOptions(cloneOptions_);
+  });
+  connect(
+      inspector_,
+      &PaintingInspector::cloneSampleModeChanged,
+      this,
+      [this](CloneSampleMode mode) {
+        cloneOptions_.sampleMode = mode;
+        canvas_->setCloneStampOptions(cloneOptions_);
+        inspector_->setCloneNotice({});
+        refreshCloneSources();
+      });
+
+  // Wire Canvas Clone Stamp feedback & stroke commit
+  connect(
+      canvas_,
+      &PaintingCanvas::cloneSamplePointChanged,
+      inspector_,
+      &PaintingInspector::setCloneSamplePoint);
+  connect(
+      canvas_,
+      &PaintingCanvas::cloneNoticeChanged,
+      inspector_,
+      &PaintingInspector::setCloneNotice);
+  connect(
+      canvas_,
+      &PaintingCanvas::cloneStrokePatchCommitted,
+      this,
+      &PaintingWorkspace::handleCloneStrokePatchCommitted);
+
+  connect(canvas_, &PaintingCanvas::filesDropped, this, &PaintingWorkspace::importFiles);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::layerSelected,
+      this,
+      [this](const QString& layerId, bool additive, bool range) {
+        document_.selectLayer(layerId, {additive, range});
+        syncUiFromDocument(false);
+      });
+  connect(trackPanel_, &LayerTrackPanel::groupSelected, this, [this](const QString& groupId) {
+    document_.selectGroup(groupId);
+    syncUiFromDocument(false);
+  });
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::layersMoveRequested,
+      this,
+      &PaintingWorkspace::moveLayers);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::layersDeleteRequested,
+      this,
+      &PaintingWorkspace::deleteLayers);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::duplicateLayersRequested,
+      this,
+      &PaintingWorkspace::duplicateSelection);
+
+  rootLayout->addWidget(verticalSplitter_, 1);
+}
+
+void PaintingWorkspace::setupShortcuts() {
+  auto* openShortcut = new QShortcut(QKeySequence::Open, this);
+  openShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(openShortcut, &QShortcut::activated, this, &PaintingWorkspace::openFilesDialog);
+
+  // Photoshop standard layer & group shortcuts
+  auto* newLayerShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N), this);
+  newLayerShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(newLayerShortcut, &QShortcut::activated, this, &PaintingWorkspace::createNewLayer);
+
+  auto* duplicateShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_J), this);
+  duplicateShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(duplicateShortcut, &QShortcut::activated, this, [this]() {
+    if (document_.hasPixelSelection()) {
+      layerViaCopy();
+    } else {
+      duplicateSelection();
+    }
+  });
+
+  auto* layerViaCutShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_J), this);
+  layerViaCutShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(layerViaCutShortcut, &QShortcut::activated, this, &PaintingWorkspace::layerViaCut);
+
+  auto* selectAllShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_A), this);
+  selectAllShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(selectAllShortcut, &QShortcut::activated, this, &PaintingWorkspace::selectAllSelection);
+
+  auto* deselectShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_D), this);
+  deselectShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(deselectShortcut, &QShortcut::activated, this, &PaintingWorkspace::deselectSelection);
+
+  auto* invertSelectionShortcut =
+      new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_I), this);
+  invertSelectionShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(
+      invertSelectionShortcut, &QShortcut::activated, this, &PaintingWorkspace::invertSelection);
+
+  auto* deleteSelectionShortcut = new QShortcut(QKeySequence(Qt::Key_Delete), this);
+  deleteSelectionShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(
+      deleteSelectionShortcut, &QShortcut::activated, this, &PaintingWorkspace::clearSelectedPixels);
+
+  auto* backspaceSelectionShortcut = new QShortcut(QKeySequence(Qt::Key_Backspace), this);
+  backspaceSelectionShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(
+      backspaceSelectionShortcut,
+      &QShortcut::activated,
+      this,
+      &PaintingWorkspace::clearSelectedPixels);
+
+  auto* groupLayersShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_G), this);
+  groupLayersShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(groupLayersShortcut, &QShortcut::activated, this, [this]() {
+    createNewGroup(true);
+  });
+
+  // Photoshop tool & Clone Stamp brush shortcuts
+  auto* moveShortcut = new QShortcut(QKeySequence(Qt::Key_V), this);
+  moveShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(moveShortcut, &QShortcut::activated, this, [this]() {
+    toggleTool(PaintingActiveTool::Move);
+  });
+
+  auto* lassoShortcut = new QShortcut(QKeySequence(Qt::Key_L), this);
+  lassoShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(lassoShortcut, &QShortcut::activated, this, [this]() {
+    toggleTool(PaintingActiveTool::Lasso);
+  });
+
+  auto* cloneShortcut = new QShortcut(QKeySequence(Qt::Key_S), this);
+  cloneShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(cloneShortcut, &QShortcut::activated, this, [this]() {
+    toggleTool(PaintingActiveTool::CloneStamp);
+  });
+
+  auto* spotHealingShortcut = new QShortcut(QKeySequence(Qt::Key_J), this);
+  spotHealingShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(spotHealingShortcut, &QShortcut::activated, this, [this]() {
+    toggleTool(PaintingActiveTool::SpotHealing);
+  });
+
+  auto* brushSmallerShortcut = new QShortcut(QKeySequence(Qt::Key_BracketLeft), this);
+  brushSmallerShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(brushSmallerShortcut, &QShortcut::activated, this, [this]() {
+    if (activeTool_ == PaintingActiveTool::CloneStamp) {
+      stepCloneBrushSize(false);
+    } else if (activeTool_ == PaintingActiveTool::SpotHealing) {
+      stepSpotBrushSize(false);
+    }
+  });
+
+  auto* brushLargerShortcut = new QShortcut(QKeySequence(Qt::Key_BracketRight), this);
+  brushLargerShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(brushLargerShortcut, &QShortcut::activated, this, [this]() {
+    if (activeTool_ == PaintingActiveTool::CloneStamp) {
+      stepCloneBrushSize(true);
+    } else if (activeTool_ == PaintingActiveTool::SpotHealing) {
+      stepSpotBrushSize(true);
+    }
+  });
+
+  auto* hardnessDownShortcut =
+      new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_BracketLeft), this);
+  hardnessDownShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(hardnessDownShortcut, &QShortcut::activated, this, [this]() {
+    if (activeTool_ == PaintingActiveTool::CloneStamp) {
+      stepCloneBrushHardness(false);
+    } else if (activeTool_ == PaintingActiveTool::SpotHealing) {
+      stepSpotBrushHardness(false);
+    }
+  });
+
+  auto* hardnessUpShortcut =
+      new QShortcut(QKeySequence(Qt::SHIFT | Qt::Key_BracketRight), this);
+  hardnessUpShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(hardnessUpShortcut, &QShortcut::activated, this, [this]() {
+    if (activeTool_ == PaintingActiveTool::CloneStamp) {
+      stepCloneBrushHardness(true);
+    } else if (activeTool_ == PaintingActiveTool::SpotHealing) {
+      stepSpotBrushHardness(true);
+    }
+  });
+
+  // Viewport camera shortcuts
+  auto* fitShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_0), this);
+  fitShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(fitShortcut, &QShortcut::activated, canvas_, &PaintingCanvas::fitToScreen);
+
+  auto* actualShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_1), this);
+  actualShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(actualShortcut, &QShortcut::activated, canvas_, &PaintingCanvas::zoomToActualPixels);
+
+  auto* zoomInShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Equal), this);
+  zoomInShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(zoomInShortcut, &QShortcut::activated, this, [this]() {
+    canvas_->zoomByFactor(1.25);
+  });
+
+  auto* zoomOutShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Minus), this);
+  zoomOutShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(zoomOutShortcut, &QShortcut::activated, this, [this]() {
+    canvas_->zoomByFactor(1.0 / 1.25);
+  });
+}
+
+void PaintingWorkspace::applyStyleSheet() {
+  const QString qss = QStringLiteral(
+      "QWidget#paintingWorkspace, QWidget#paintingTopSection, QSplitter#paintingVerticalSplitter {"
+      "  background-color: %1;"
+      "  color: %2;"
+      "}")
+                          .arg(QString::fromLatin1(theme::kColorBgWorkspace))
+                          .arg(QString::fromLatin1(theme::kColorTextPrimary));
+  setStyleSheet(qss);
+}
+
+void PaintingWorkspace::setActiveTool(PaintingActiveTool tool) {
+  if (activeTool_ == tool) {
+    return;
+  }
+  activeTool_ = tool;
+  if (tools_) {
+    tools_->setActiveTool(tool);
+  }
+  if (inspector_) {
+    inspector_->setActiveTool(tool);
+    inspector_->setCloneNotice({});
+  }
+  if (canvas_) {
+    const bool moveActive = (tool == PaintingActiveTool::Move);
+    const bool cloneActive = (tool == PaintingActiveTool::CloneStamp);
+    const bool lassoActive = (tool == PaintingActiveTool::Lasso);
+    const bool spotActive = (tool == PaintingActiveTool::SpotHealing);
+    canvas_->setMoveActive(moveActive);
+    canvas_->setCloneStampActive(cloneActive);
+    canvas_->setLassoActive(lassoActive);
+    canvas_->setSpotHealingActive(spotActive);
+    if (cloneActive || spotActive) {
+      refreshCloneSources();
+    }
+  }
+}
+
+void PaintingWorkspace::createNewLayer() {
+  if (importing_) {
+    return;
+  }
+  if (document_.createNewLayer() != nullptr) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::duplicateSelection() {
+  if (importing_) {
+    return;
+  }
+  if (document_.duplicateSelection()) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::createNewGroup(bool groupSelectedLayers) {
+  if (importing_) {
+    return;
+  }
+  if (document_.createNewGroup(groupSelectedLayers) != nullptr) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::moveLayers(
+    const std::vector<QString>& layerIds,
+    const QString& targetGroupId,
+    int targetIndex) {
+  if (importing_) {
+    return;
+  }
+  if (document_.moveLayers(layerIds, targetGroupId, targetIndex)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::deleteLayers(const std::vector<QString>& layerIds) {
+  if (importing_) {
+    return;
+  }
+  closeColorRangeSession();
+  if (document_.deleteLayers(layerIds)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::selectAllSelection() {
+  if (importing_) {
+    return;
+  }
+  if (document_.selectAllSelection()) {
+    syncUiFromDocument(false);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::deselectSelection() {
+  if (importing_) {
+    return;
+  }
+  if (document_.clearPixelSelection()) {
+    syncUiFromDocument(false);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::invertSelection() {
+  if (importing_) {
+    return;
+  }
+  if (document_.invertPixelSelection()) {
+    syncUiFromDocument(false);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::clearSelectedPixels() {
+  if (importing_) {
+    return;
+  }
+  if (document_.clearSelectedPixels()) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::layerViaCopy() {
+  if (importing_) {
+    return;
+  }
+  if (document_.layerViaSelection(false) != nullptr) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::layerViaCut() {
+  if (importing_) {
+    return;
+  }
+  if (document_.layerViaSelection(true) != nullptr) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::beginSelectionTransform(SelectionTransformMode mode) {
+  if (importing_ || !canvas_ || !document_.hasPixelSelection()) {
+    return;
+  }
+  closeColorRangeSession();
+  canvas_->beginSelectionTransform(mode);
+  if (inspector_) {
+    inspector_->setSelectionTransformState(canvas_->isSelectionTransformActive(), mode);
+  }
+}
+
+void PaintingWorkspace::setSelectionTransformMode(SelectionTransformMode mode) {
+  if (!canvas_ || !canvas_->isSelectionTransformActive()) {
+    return;
+  }
+  canvas_->setSelectionTransformMode(mode);
+  if (inspector_) {
+    inspector_->setSelectionTransformState(true, mode);
+  }
+}
+
+void PaintingWorkspace::commitSelectionTransform() {
+  if (canvas_ && canvas_->isSelectionTransformActive()) {
+    canvas_->commitSelectionTransform();
+  }
+}
+
+void PaintingWorkspace::cancelSelectionTransform() {
+  if (canvas_ && canvas_->isSelectionTransformActive()) {
+    canvas_->cancelSelectionTransform();
+  }
+  if (inspector_) {
+    inspector_->setSelectionTransformState(false, SelectionTransformMode::Distort);
+  }
+}
+
+bool PaintingWorkspace::isSelectionTransformActive() const {
+  return canvas_ != nullptr && canvas_->isSelectionTransformActive();
+}
+
+void PaintingWorkspace::handleSelectionTransformCommitted(
+    const std::array<QPointF, 4>& destQuad) {
+  if (inspector_) {
+    inspector_->setSelectionTransformState(false, SelectionTransformMode::Distort);
+  }
+  if (importing_) {
+    return;
+  }
+  if (document_.transformPixelSelection(destQuad)) {
+    syncUiFromDocument(false);
+    emitHistoryState();
+  }
+}
+
+bool PaintingWorkspace::canOpenColorRange() const {
+  if (importing_) {
+    return false;
+  }
+  const PaintingLayerRecord* active = document_.activeLayer();
+  return active != nullptr && active->surface != nullptr && active->surface->isValid();
+}
+
+void PaintingWorkspace::openColorRangeDialog() {
+  if (!canOpenColorRange()) {
+    return;
+  }
+  const PaintingLayerRecord* active = document_.activeLayer();
+  if (!colorRangeDialog_) {
+    colorRangeDialog_ = new ColorRangeDialog(this);
+    connect(
+        colorRangeDialog_,
+        &ColorRangeDialog::previewImageUpdated,
+        canvas_,
+        &PaintingCanvas::setColorRangePreviewImage);
+    connect(
+        colorRangeDialog_,
+        &ColorRangeDialog::eyedropperModeChanged,
+        this,
+        [this](ColorRangeEyedropperMode mode) {
+          if (canvas_ && colorRangeDialog_ && colorRangeDialog_->isVisible()) {
+            canvas_->setColorRangeSampling(true, mode);
+          }
+        });
+    connect(
+        colorRangeDialog_,
+        &ColorRangeDialog::sampledColorChanged,
+        this,
+        [this](const QColor& color) {
+          if (tools_) {
+            tools_->setSelectedColor(color);
+          }
+        });
+    connect(
+        colorRangeDialog_,
+        &ColorRangeDialog::colorRangeAccepted,
+        this,
+        [this](const ColorRangeParams& params) {
+          closeColorRangeSession();
+          applyColorRangeSelection(params);
+        });
+    connect(colorRangeDialog_, &ColorRangeDialog::colorRangeCancelled, this, [this]() {
+      closeColorRangeSession();
+    });
+  }
+
+  colorRangeDialog_->setSourceImage(document_.buildLayerTargetImage(active->id));
+  if (canvas_) {
+    canvas_->setColorRangeSampling(true, colorRangeDialog_->eyedropperMode());
+  }
+  colorRangeDialog_->show();
+  colorRangeDialog_->raise();
+  colorRangeDialog_->activateWindow();
+}
+
+bool PaintingWorkspace::applyColorRangeSelection(const ColorRangeParams& params) {
+  if (importing_) {
+    return false;
+  }
+  if (tools_ && !params.samples.empty() && params.samples.back().color.isValid()) {
+    tools_->setSelectedColor(params.samples.back().color);
+  }
+  if (document_.applyColorRangeSelection(params)) {
+    syncUiFromDocument(false);
+    emitHistoryState();
+    return true;
+  }
+  return false;
+}
+
+void PaintingWorkspace::closeColorRangeSession() {
+  if (canvas_) {
+    canvas_->setColorRangeSampling(false);
+    canvas_->setColorRangePreviewImage({});
+  }
+}
+
+void PaintingWorkspace::moveActiveContent(int dx, int dy, bool duplicate) {
+  if (importing_) {
+    return;
+  }
+  if (document_.moveActiveContent(dx, dy, duplicate)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::alignActiveContent(MoveAlignMode mode) {
+  if (importing_) {
+    return;
+  }
+  if (document_.alignActiveContent(mode)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::syncMoveOptionsToUi() {
+  if (inspector_) {
+    inspector_->setMoveToolOptions(moveOptions_);
+  }
+  if (canvas_) {
+    canvas_->setMoveOptions(moveOptions_);
+  }
+}
+
+void PaintingWorkspace::stepCloneBrushSize(bool increase) {
+  cloneOptions_.sizePx = xuandu::stepCloneBrushSize(cloneOptions_.sizePx, increase);
+  syncCloneOptionsToUi();
+}
+
+void PaintingWorkspace::stepCloneBrushHardness(bool increase) {
+  cloneOptions_.hardness = xuandu::stepCloneBrushHardness(cloneOptions_.hardness, increase);
+  syncCloneOptionsToUi();
+}
+
+void PaintingWorkspace::stepSpotBrushSize(bool increase) {
+  spotOptions_.sizePx = xuandu::stepCloneBrushSize(spotOptions_.sizePx, increase);
+  syncSpotHealingOptionsToUi();
+}
+
+void PaintingWorkspace::stepSpotBrushHardness(bool increase) {
+  spotOptions_.hardness = xuandu::stepCloneBrushHardness(spotOptions_.hardness, increase);
+  syncSpotHealingOptionsToUi();
+}
+
+void PaintingWorkspace::undo() {
+  if (importing_) {
+    return;
+  }
+  if (document_.undo()) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::redo() {
+  if (importing_) {
+    return;
+  }
+  if (document_.redo()) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::openFilesDialog() {
+  if (importing_) {
+    return;
+  }
+
+  const QStringList selectedPaths = QFileDialog::getOpenFileNames(
+      this,
+      QStringLiteral("打开书画图像"),
+      lastOpenDirectory_,
+      supportedImageFileDialogFilter());
+
+  if (selectedPaths.isEmpty()) {
+    return;
+  }
+
+  lastOpenDirectory_ = QFileInfo(selectedPaths.front()).absolutePath();
+  importFiles(selectedPaths);
+}
+
+void PaintingWorkspace::importFiles(const QStringList& filePaths) {
+  if (importing_ || filePaths.isEmpty()) {
+    return;
+  }
+
+  importing_ = true;
+  emitHistoryState();
+  if (tools_) {
+    tools_->setImporting(true);
+    tools_->setImportError({});
+  }
+
+  if (isVisible()) {
+    if (!progressDialog_) {
+      progressDialog_ = new ImageProgressDialog(this);
+    }
+    const QString firstLabel = QFileInfo(filePaths.front()).fileName();
+    progressDialog_->setProgress(
+        QStringLiteral("正在打开书画图像"),
+        filePaths.size() > 1
+            ? QStringLiteral("1 / %1 · %2").arg(filePaths.size()).arg(firstLabel)
+            : firstLabel,
+        QStringLiteral("正在准备读取"),
+        0.0);
+    progressDialog_->show();
+  }
+
+  QPointer<PaintingWorkspace> self(this);
+  QThreadPool::globalInstance()->start([self, filePaths]() {
+    std::vector<ImageLoadResult> loaded;
+    loaded.reserve(static_cast<std::size_t>(filePaths.size()));
+    QStringList failedNames;
+
+    const int total = static_cast<int>(filePaths.size());
+    for (int index = 0; index < total; ++index) {
+      const QString& path = filePaths[index];
+      const QString fileName = QFileInfo(path).fileName();
+      const QString itemLabel =
+          total > 1 ? QStringLiteral("%1 / %2 · %3").arg(index + 1).arg(total).arg(fileName)
+                    : fileName;
+
+      auto report = [self, itemLabel, index, total](const ImageLoadProgress& progress) {
+        if (!self) {
+          return;
+        }
+        const double overall = (static_cast<double>(index) + progress.fraction) / total;
+        QMetaObject::invokeMethod(
+            self,
+            [self, itemLabel, stage = progress.stage, overall]() {
+              if (self) {
+                self->updateImportProgress(itemLabel, stage, overall);
+              }
+            },
+            Qt::QueuedConnection);
+      };
+
+      report({QStringLiteral("正在准备读取"), 0.0});
+      ImageLoadResult result = loadImageFromFile(path, report);
+      if (result.ok()) {
+        loaded.push_back(std::move(result));
+      } else {
+        failedNames.push_back(fileName.isEmpty() ? path : fileName);
+      }
+    }
+
+    if (!self) {
+      return;
+    }
+    QMetaObject::invokeMethod(
+        self,
+        [self, loaded = std::move(loaded), failedNames]() mutable {
+          if (self) {
+            self->finishImport(loaded, failedNames);
+          }
+        },
+        Qt::QueuedConnection);
+  });
+}
+
+void PaintingWorkspace::updateImportProgress(
+    const QString& item,
+    const QString& stage,
+    double fraction) {
+  if (progressDialog_ && progressDialog_->isVisible()) {
+    progressDialog_->setProgress(QStringLiteral("正在打开书画图像"), item, stage, fraction);
+  }
+}
+
+void PaintingWorkspace::finishImport(
+    const std::vector<ImageLoadResult>& loadedResults,
+    const QStringList& failedNames) {
+  if (progressDialog_) {
+    progressDialog_->hide();
+  }
+
+  importing_ = false;
+  if (tools_) {
+    tools_->setImporting(false);
+  }
+
+  const int addedCount = document_.appendImageLayers(loadedResults);
+  if (addedCount > 0) {
+    syncUiFromDocument(true);
+  }
+
+  if (!failedNames.isEmpty() && tools_) {
+    tools_->setImportError(
+        QStringLiteral("无法打开：%1").arg(failedNames.join(QStringLiteral("、"))));
+  }
+
+  emitHistoryState();
+  emit importFinished(addedCount, static_cast<int>(failedNames.size()));
+}
+
+void PaintingWorkspace::handleCloneStrokePatchCommitted(const CloneStrokePatch& patch) {
+  const PaintingLayerRecord* active = document_.activeLayer();
+  if (!active || !patch.isValid()) {
+    return;
+  }
+  if (document_.commitLayerPatch(active->id, patch)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::handleLassoPolygonCompleted(
+    const std::vector<QPointF>& imagePoints,
+    LassoSelectionMode effectiveMode) {
+  if (importing_) {
+    return;
+  }
+  if (document_.applyLassoPolygon(
+          imagePoints, effectiveMode, lassoOptions_.antiAlias, lassoOptions_.featherPx)) {
+    syncUiFromDocument(false);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::handleSelectionTranslateRequested(int dx, int dy) {
+  if (importing_) {
+    return;
+  }
+  if (document_.translatePixelSelection(dx, dy)) {
+    syncUiFromDocument(false);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::syncLassoOptionsToUi() {
+  if (inspector_) {
+    inspector_->setLassoOptions(lassoOptions_);
+  }
+  if (canvas_) {
+    canvas_->setLassoOptions(lassoOptions_);
+  }
+}
+
+void PaintingWorkspace::syncCloneOptionsToUi() {
+  if (inspector_) {
+    inspector_->setCloneStampOptions(cloneOptions_);
+  }
+  if (canvas_) {
+    canvas_->setCloneStampOptions(cloneOptions_);
+  }
+}
+
+void PaintingWorkspace::syncSpotHealingOptionsToUi() {
+  if (inspector_) {
+    inspector_->setSpotHealingOptions(spotOptions_);
+  }
+  if (canvas_) {
+    canvas_->setSpotHealingOptions(spotOptions_);
+  }
+}
+
+void PaintingWorkspace::refreshCloneSources() {
+  if (!canvas_) {
+    return;
+  }
+  if (!document_.activeLayer()) {
+    canvas_->setCloneSources({}, {});
+    return;
+  }
+
+  if (activeTool_ == PaintingActiveTool::CloneStamp) {
+    QImage sourceImg = document_.buildCloneSourceImage(cloneOptions_.sampleMode);
+    QImage underlayImg = (cloneOptions_.sampleMode == CloneSampleMode::AllLayers)
+                             ? document_.buildUnderlayImage()
+                             : QImage{};
+    canvas_->setCloneSources(std::move(sourceImg), std::move(underlayImg));
+    return;
+  }
+
+  if (activeTool_ == PaintingActiveTool::SpotHealing) {
+    const CloneSampleMode mode =
+        spotOptions_.sampleAllLayers ? CloneSampleMode::AllLayers : CloneSampleMode::CurrentLayer;
+    QImage sourceImg = document_.buildCloneSourceImage(mode);
+    QImage underlayImg =
+        spotOptions_.sampleAllLayers ? document_.buildUnderlayImage() : QImage{};
+    canvas_->setCloneSources(std::move(sourceImg), std::move(underlayImg));
+    return;
+  }
+
+  canvas_->setCloneSources({}, {});
+}
+
+void PaintingWorkspace::syncUiFromDocument(bool rebuildTracks) {
+  if (trackPanel_) {
+    if (rebuildTracks) {
+      trackPanel_->setGroups(document_.toTrackGroupUiItems());
+    }
+    trackPanel_->setSelection(
+        document_.selection().selectedLayerIds, document_.selection().selectedGroupId);
+  }
+
+  if (tools_) {
+    tools_->setCanDuplicateLayer(document_.canDuplicateSelection());
+  }
+
+  syncCanvasFromActiveLayer();
+  const QRect moveBounds = document_.activeContentBounds();
+  if (canvas_) {
+    canvas_->setSelectionMask(document_.selectionMask());
+    canvas_->setMoveContentBounds(moveBounds);
+  }
+  if (inspector_) {
+    const PaintingLayerRecord* active = document_.activeLayer();
+    const auto mask = document_.selectionMask();
+    const bool hasSel = (mask != nullptr && !mask->isEmpty());
+    const bool canExtract =
+        active != nullptr && active->surface != nullptr && active->surface->isValid();
+    inspector_->setMoveTargetState(canExtract || hasSel, hasSel, moveBounds);
+    inspector_->setLassoSelectionState(
+        active != nullptr,
+        hasSel,
+        hasSel ? mask->bounds() : QRect{},
+        hasSel && mask->hasVisibleContour(),
+        canExtract);
+    emit selectionActionsStateChanged(active != nullptr, hasSel, canOpenColorRange());
+  }
+  refreshCloneSources();
+}
+
+void PaintingWorkspace::syncCanvasFromActiveLayer() {
+  if (!canvas_) {
+    return;
+  }
+  const PaintingLayerRecord* layer = document_.activeLayer();
+  if (!layer) {
+    lastCanvasLayerId_.clear();
+    canvas_->clearCanvas();
+    return;
+  }
+
+  const bool sameLayer = (layer->id == lastCanvasLayerId_);
+  if (!sameLayer && colorRangeDialog_ && colorRangeDialog_->isVisible()) {
+    colorRangeDialog_->hide();
+    closeColorRangeSession();
+  }
+  lastCanvasLayerId_ = layer->id;
+
+  if (layer->kind == PaintingLayerKind::Image && layer->surface && layer->surface->isValid()) {
+    canvas_->setSurface(layer->surface, sameLayer);
+    canvas_->setLayerGeometry(layer->width, layer->height, QPoint(layer->offsetX, layer->offsetY));
+  } else {
+    canvas_->setBlankCanvas(layer->width, layer->height, sameLayer);
+  }
+
+  const auto& floating = document_.floatingSelection();
+  if (floating.isActive() && floating.layerId == layer->id) {
+    canvas_->setCommittedFloatingSelection(floating.pixels, floating.currentRect());
+  } else {
+    canvas_->setCommittedFloatingSelection({}, {});
+  }
+}
+
+void PaintingWorkspace::emitHistoryState() {
+  emit historyStateChanged(canUndo(), canRedo());
+}
+
+void PaintingWorkspace::toggleTool(PaintingActiveTool tool) {
+  setActiveTool(activeTool_ == tool ? PaintingActiveTool::None : tool);
+}
+
+void PaintingWorkspace::resizeEvent(QResizeEvent* event) {
+  QWidget::resizeEvent(event);
+  applyResponsiveLayout(event->size().width(), event->size().height());
+}
+
+void PaintingWorkspace::applyResponsiveLayout(int viewportWidth, int viewportHeight) {
+  const PaintingLayoutMetrics metrics = computePaintingLayoutMetrics(viewportWidth, viewportHeight);
+
+  if (inspector_) {
+    inspector_->applyResponsiveMetrics(metrics.inspectorWidth);
+  }
+  if (tools_) {
+    tools_->applyResponsiveMetrics(metrics.toolsWidth, metrics.backButtonMinHeight);
+  }
+  if (trackPanel_) {
+    trackPanel_->applyResponsiveMetrics(metrics.trackRowHeight, metrics.trackHeaderWidth);
+  }
+
+  const int innerHeight = std::max(0, viewportHeight - 2 * kWorkspacePadding);
+  if (customTrackHeight_.has_value()) {
+    customTrackHeight_ = clampTrackPanelHeight(*customTrackHeight_, viewportHeight);
+    applyTrackHeight(*customTrackHeight_, innerHeight);
+  } else {
+    applyTrackHeight(metrics.defaultTrackPanelHeight, innerHeight);
+  }
+}
+
+void PaintingWorkspace::applyTrackHeight(int targetTrackHeight, int availableHeight) {
+  if (!verticalSplitter_ || availableHeight <= kTrackSplitterHandleHeight) {
+    return;
+  }
+  const int usable = availableHeight - kTrackSplitterHandleHeight;
+  const int trackH = std::clamp(
+      targetTrackHeight,
+      kMinTrackPanelHeight,
+      std::max(kMinTrackPanelHeight, usable - kMinWorkspaceTopHeight));
+  const int topH = std::max(kMinWorkspaceTopHeight, usable - trackH);
+  verticalSplitter_->setSizes({topH, trackH});
+}
+
+void PaintingWorkspace::handleSplitterMoved(int /*pos*/, int /*index*/) {
+  if (!verticalSplitter_) {
+    return;
+  }
+  const QList<int> sizes = verticalSplitter_->sizes();
+  if (sizes.size() < 2) {
+    return;
+  }
+  const int clamped = clampTrackPanelHeight(sizes[1], height());
+  customTrackHeight_ = clamped;
+  if (clamped != sizes[1]) {
+    applyTrackHeight(clamped, std::max(0, height() - 2 * kWorkspacePadding));
+  }
+}
+
+void PaintingWorkspace::resetTrackPanelHeight() {
+  customTrackHeight_.reset();
+  applyResponsiveLayout(width(), height());
+}
+
+}  // namespace xuandu
