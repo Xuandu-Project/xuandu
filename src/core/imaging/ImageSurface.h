@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QImage>
+#include <QRect>
 #include <QSize>
 #include <QString>
 
@@ -8,11 +9,12 @@
 #include <memory>
 #include <vector>
 
+#include "core/imaging/TiledImagePyramid.h"
+
 namespace xuandu {
 
-// Native C++ display pixel budget before falling back to stream-scaled display proxy.
-// 64 MP RGBA (~256 MB) handles large lossless calligraphy/painting scans natively,
-// while preventing OOM on extreme multi-gigapixel scans prior to out-of-core tiling.
+// Native in-memory display pixel budget before switching to Out-of-Core TiledImagePyramid
+// (for TIFF/BigTIFF) or stream-scaled proxy (for non-TIFF formats).
 inline constexpr std::int64_t kMaxNativeDisplayPixels = 64'000'000;
 inline constexpr int kMaxNativeDisplayEdge = 32'768;
 inline constexpr int kLayerThumbnailMaxEdge = 240;
@@ -26,8 +28,10 @@ struct DisplayDimensions {
 DisplayDimensions computeDisplayDimensions(int originalWidth, int originalHeight);
 QString formatByteSize(std::int64_t bytes);
 
-// Immutable decoded image surface with precomputed mipmap pyramid & thumbnail.
-// Shared via std::shared_ptr for O(1) zero-copy layer duplication & history snapshots.
+// Immutable image surface supporting BOTH:
+//  1) In-memory Mipmap Pyramid (images <= 64 MP)
+//  2) Out-of-Core BigTIFF TiledImagePyramid + Copy-on-Write dirty tiles (10 GB - 100 GB+ TIFFs)
+// Shared via std::shared_ptr for O(1) zero-copy layer duplication & Undo/Redo history snapshots.
 class ImageSurface {
  public:
   ImageSurface() = default;
@@ -40,31 +44,66 @@ class ImageSurface {
       QString format,
       std::int64_t fileSizeBytes);
 
+  static std::shared_ptr<const ImageSurface> fromTiledPyramid(
+      std::shared_ptr<TiledImagePyramid> pyramid,
+      QString format = QStringLiteral("tif"));
+
   // Fast incremental update: applies `patchedRegion` into `dirtyRect` and updates ONLY the
-  // affected sub-rectangle of every mipmap level (O(dirtyArea) instead of rebuilding whole pyramid).
+  // affected sub-rectangle of every mipmap level (or sparse COW 512x512 tiles when tiled!).
   std::shared_ptr<const ImageSurface> withPatchedRegion(
       const QRect& dirtyRect,
       const QImage& patchedRegion) const;
 
-  bool isValid() const { return !mipLevels_.empty() && !mipLevels_.front().isNull(); }
+  bool isValid() const {
+    return (tiledPyramid_ != nullptr && !mipLevels_.empty() && !mipLevels_.front().isNull()) ||
+           (!mipLevels_.empty() && !mipLevels_.front().isNull());
+  }
+  bool isTiled() const { return tiledPyramid_ != nullptr; }
+  std::shared_ptr<TiledImagePyramid> tiledPyramid() const { return tiledPyramid_; }
+  const DirtyTileMap* dirtyTiles() const { return dirtyTiles_ ? dirtyTiles_.get() : nullptr; }
+  std::uint64_t dirtyTileRevision() const { return dirtyTileRevision_; }
+
   int originalWidth() const { return originalWidth_; }
   int originalHeight() const { return originalHeight_; }
-  int displayWidth() const { return isValid() ? mipLevels_.front().width() : 0; }
-  int displayHeight() const { return isValid() ? mipLevels_.front().height() : 0; }
+  int displayWidth() const {
+    if (tiledPyramid_) {
+      return tiledPyramid_->width();
+    }
+    return isValid() ? mipLevels_.front().width() : 0;
+  }
+  int displayHeight() const {
+    if (tiledPyramid_) {
+      return tiledPyramid_->height();
+    }
+    return isValid() ? mipLevels_.front().height() : 0;
+  }
   bool isProxy() const { return isProxy_; }
   const QString& format() const { return format_; }
   std::int64_t fileSizeBytes() const { return fileSizeBytes_; }
 
+  // Returns full L0 image for in-memory surfaces, or resident overview image for tiled surfaces.
   const QImage& fullImage() const { return mipLevels_.front(); }
+  const QImage& overviewImage() const { return mipLevels_.front(); }
   const QImage& thumbnail() const { return thumbnail_; }
   std::size_t mipLevelCount() const { return mipLevels_.size(); }
   const QImage& mipLevel(std::size_t index) const { return mipLevels_[index]; }
 
-  // Selects the sharpest mipmap level providing >= 1.5x oversampling for crisp Lanczos-2 rendering.
+  // Tiled-safe non-blocking & blocking tile accessors (checks COW dirty tiles first).
+  QImage getTileCached(const TileKey& key) const;
+  QImage getTileSync(const TileKey& key) const;
+
+  // Reads an arbitrary Level-0 region at 1:1 native resolution (works for both in-memory & tiled!).
+  QImage readRegion(const QRect& regionL0) const;
+
+  // Selects the sharpest resident mipmap level providing >= 1.5x oversampling.
   std::size_t selectMipLevelIndex(double targetPhysicalWidth, double targetPhysicalHeight) const;
   const QImage& selectMipLevel(double targetPhysicalWidth, double targetPhysicalHeight) const;
 
  private:
+  std::shared_ptr<TiledImagePyramid> tiledPyramid_;
+  std::shared_ptr<const DirtyTileMap> dirtyTiles_;
+  std::uint64_t dirtyTileRevision_ = 0;
+
   std::vector<QImage> mipLevels_;
   QImage thumbnail_;
   int originalWidth_ = 0;

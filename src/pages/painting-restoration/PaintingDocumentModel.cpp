@@ -14,6 +14,7 @@ namespace xuandu {
 namespace {
 
 constexpr std::size_t kMaxHistoryDepth = 100;
+constexpr std::int64_t kMaxInMemoryCanvasPixels = 64LL * 1024 * 1024;
 const QString kDefaultGroupId = QStringLiteral("group-1");
 
 QString generateUuid() {
@@ -187,6 +188,13 @@ const PaintingLayerRecord* PaintingDocumentModel::createNewLayer() {
   created.name = makeSequentialName(QStringLiteral("图层"), existingNames);
   created.width = dims.width();
   created.height = dims.height();
+  if (const PaintingLayerRecord* ref = activeLayer()) {
+    const QSize refDisp = layerCanvasDisplaySize(ref->id);
+    if (!refDisp.isEmpty()) {
+      created.canvasDisplayWidth = refDisp.width();
+      created.canvasDisplayHeight = refDisp.height();
+    }
+  }
 
   const QString createdId = created.id;
   auto& targetLayers = next.groups[targetGroupIdx].layers;
@@ -407,6 +415,8 @@ int PaintingDocumentModel::appendImageLayers(const std::vector<ImageLoadResult>&
     record.sourcePath = item.sourcePath;
     record.width = item.surface->originalWidth();
     record.height = item.surface->originalHeight();
+    record.canvasDisplayWidth = item.surface->displayWidth();
+    record.canvasDisplayHeight = item.surface->displayHeight();
     record.surface = item.surface;
     lastAddedId = record.id;
     additions.push_back(std::move(record));
@@ -529,10 +539,10 @@ inline QRgb compositePremulOver(QRgb dst, QRgb src) {
 }
 
 QSize resolveLayerCanvasDisplaySize(const PaintingLayerRecord& layer) {
-  if (layer.surface && layer.surface->isValid() && !layer.surface->isProxy()) {
-    return {std::max(1, layer.width), std::max(1, layer.height)};
+  if (layer.canvasDisplayWidth > 0 && layer.canvasDisplayHeight > 0) {
+    return {layer.canvasDisplayWidth, layer.canvasDisplayHeight};
   }
-  if (layer.surface && layer.surface->isValid() && layer.offsetX == 0 && layer.offsetY == 0) {
+  if (layer.surface && layer.surface->isValid()) {
     return {layer.surface->displayWidth(), layer.surface->displayHeight()};
   }
   return {std::max(1, layer.width), std::max(1, layer.height)};
@@ -548,16 +558,23 @@ void compositeRectOntoLayerNonDestructive(
   }
 
   if (layer.surface && layer.surface->isValid()) {
-    const QImage& baseImg = layer.surface->fullImage();
-    const QRect layerRect(layer.offsetX, layer.offsetY, baseImg.width(), baseImg.height());
+    const QRect layerRect(
+        layer.offsetX, layer.offsetY, layer.surface->displayWidth(), layer.surface->displayHeight());
     const QRect unionRect = layerRect.united(floatRect);
 
-    if (unionRect == layerRect) {
-      // Fast incremental path: floating pixels fall within existing layer buffer
-      const QRect localRect = floatRect.translated(-layer.offsetX, -layer.offsetY);
-      QImage patched = baseImg.copy(localRect);
+    if (unionRect == layerRect || layer.surface->isTiled()) {
+      // Fast incremental COW path (works O(patch) for both in-memory and out-of-core BigTIFF!)
+      const QRect clipped = floatRect.intersected(layerRect);
+      if (clipped.isEmpty()) {
+        return;
+      }
+      const QRect localRect = clipped.translated(-layer.offsetX, -layer.offsetY);
+      QImage patched = layer.surface->readRegion(localRect);
+      const int fOffX = clipped.left() - floatRect.left();
+      const int fOffY = clipped.top() - floatRect.top();
       for (int row = 0; row < localRect.height(); ++row) {
-        const auto* fRow = reinterpret_cast<const QRgb*>(floatingImg.constScanLine(row));
+        const auto* fRow =
+            reinterpret_cast<const QRgb*>(floatingImg.constScanLine(fOffY + row)) + fOffX;
         auto* pRow = reinterpret_cast<QRgb*>(patched.scanLine(row));
         for (int col = 0; col < localRect.width(); ++col) {
           pRow[col] = compositePremulOver(pRow[col], fRow[col]);
@@ -569,6 +586,8 @@ void compositeRectOntoLayerNonDestructive(
       }
       return;
     }
+
+    const QImage& baseImg = layer.surface->fullImage();
 
     // Expand layer buffer to hold both existing pixels and off-canvas floating pixels (zero crop!)
     QImage expanded(unionRect.size(), QImage::Format_ARGB32_Premultiplied);
@@ -589,8 +608,13 @@ void compositeRectOntoLayerNonDestructive(
         dRow[col] = compositePremulOver(dRow[col], fRow[col]);
       }
     }
+    const int origW = layer.surface ? layer.surface->originalWidth() : std::max(1, layer.width);
+    const int origH = layer.surface ? layer.surface->originalHeight() : std::max(1, layer.height);
+    const bool wasProxy = layer.surface ? layer.surface->isProxy() : false;
+    const QString fmt = layer.surface ? layer.surface->format() : QStringLiteral("png");
+    const std::int64_t fbytes = layer.surface ? layer.surface->fileSizeBytes() : 0;
     auto expandedSurf = ImageSurface::fromDecodedImage(
-        std::move(expanded), unionRect.width(), unionRect.height(), false, QStringLiteral("png"), 0);
+        std::move(expanded), origW, origH, wasProxy, fmt, fbytes);
     if (expandedSurf && expandedSurf->isValid()) {
       layer.surface = std::move(expandedSurf);
       layer.offsetX = unionRect.left();
@@ -635,6 +659,27 @@ QImage buildCanvasAlignedLayerImage(
   const bool hasFloatForLayer =
       floating != nullptr && floating->isActive() && floating->layerId == layer.id;
 
+  if (layer.surface && layer.surface->isValid() && layer.surface->isTiled()) {
+    if (static_cast<std::int64_t>(cw) * ch > kMaxInMemoryCanvasPixels) {
+      return layer.surface->overviewImage();
+    }
+    const QImage fullTiled =
+        layer.surface->readRegion(QRect(0, 0, layer.surface->displayWidth(), layer.surface->displayHeight()));
+    if (layer.offsetX == 0 && layer.offsetY == 0 && fullTiled.width() == cw &&
+        fullTiled.height() == ch && !hasFloatForLayer) {
+      return fullTiled;
+    }
+    QImage out(cw, ch, QImage::Format_ARGB32_Premultiplied);
+    out.fill(Qt::transparent);
+    QPainter p(&out);
+    p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+    p.drawImage(layer.offsetX, layer.offsetY, fullTiled);
+    if (hasFloatForLayer) {
+      p.drawImage(floating->currentRect().topLeft(), floating->pixels);
+    }
+    return out;
+  }
+
   if (layer.surface && layer.surface->isValid() && layer.offsetX == 0 && layer.offsetY == 0 &&
       layer.surface->displayWidth() == cw && layer.surface->displayHeight() == ch &&
       !hasFloatForLayer) {
@@ -659,11 +704,18 @@ QImage buildCanvasAlignedLayerImage(
 
 bool PaintingDocumentModel::commitLayerPatch(
     const QString& layerId,
-    const CloneStrokePatch& patch) {
+    const CloneStrokePatch& patch,
+    const ProgressCallback& onProgress) {
+  auto report = [&](const QString& stage, double fraction) {
+    if (onProgress) {
+      onProgress(stage, fraction);
+    }
+  };
   if (layerId.isEmpty() || patch.isEmpty()) {
     return false;
   }
 
+  report(QStringLiteral("正在准备图层快照..."), 0.15);
   PaintingDocumentSnapshot next = present_;
   if (next.floatingSelection.isActive() && next.floatingSelection.layerId == layerId) {
     flattenFloatingIntoSnapshot(next);
@@ -687,12 +739,22 @@ bool PaintingDocumentModel::commitLayerPatch(
 
   std::shared_ptr<const ImageSurface> newSurface;
   if (target->surface && target->surface->isValid()) {
-    const QImage& baseImg = target->surface->fullImage();
-    const QRect layerRect(target->offsetX, target->offsetY, baseImg.width(), baseImg.height());
-    if (layerRect.contains(patch.dirtyRect)) {
-      const QRect localDirty = patch.dirtyRect.translated(-target->offsetX, -target->offsetY);
-      newSurface = target->surface->withPatchedRegion(localDirty, patch.patchedRegion);
+    const QRect layerRect(
+        target->offsetX, target->offsetY, target->surface->displayWidth(), target->surface->displayHeight());
+    if (layerRect.contains(patch.dirtyRect) || target->surface->isTiled()) {
+      const QRect clipped = patch.dirtyRect.intersected(layerRect);
+      if (!clipped.isEmpty()) {
+        report(QStringLiteral("正在更新分块金字塔与缩略图..."), 0.45);
+        const QRect localDirty = clipped.translated(-target->offsetX, -target->offsetY);
+        const QImage subPatch =
+            (clipped == patch.dirtyRect)
+                ? patch.patchedRegion
+                : patch.patchedRegion.copy(clipped.translated(-patch.dirtyRect.topLeft()));
+        newSurface = target->surface->withPatchedRegion(localDirty, subPatch);
+      }
     } else {
+      report(QStringLiteral("正在扩展图层画布..."), 0.45);
+      const QImage& baseImg = target->surface->fullImage();
       // Shifted layer painted outside its current rect: expand non-destructively!
       const QRect unionRect = layerRect.united(patch.dirtyRect);
       QImage expanded(unionRect.size(), QImage::Format_ARGB32_Premultiplied);
@@ -718,36 +780,54 @@ bool PaintingDocumentModel::commitLayerPatch(
     }
   } else {
     // First stroke onto a previously blank transparent layer
-    const int w = std::max(1, target->width);
-    const int h = std::max(1, target->height);
-    QImage blank(w, h, QImage::Format_ARGB32_Premultiplied);
-    blank.fill(Qt::transparent);
-
-    const QRect clipped = patch.dirtyRect.intersected(blank.rect());
-    if (!clipped.isEmpty()) {
-      const int srcOffX = clipped.left() - patch.dirtyRect.left();
-      const int srcOffY = clipped.top() - patch.dirtyRect.top();
-      const int copyW = std::min(clipped.width(), patch.patchedRegion.width() - srcOffX);
-      const int copyH = std::min(clipped.height(), patch.patchedRegion.height() - srcOffY);
-      for (int row = 0; row < copyH; ++row) {
-        const auto* src = reinterpret_cast<const std::uint32_t*>(
-                              patch.patchedRegion.constScanLine(srcOffY + row)) +
-                          srcOffX;
-        auto* dst =
-            reinterpret_cast<std::uint32_t*>(blank.scanLine(clipped.top() + row)) + clipped.left();
-        std::memcpy(dst, src, static_cast<std::size_t>(copyW) * sizeof(std::uint32_t));
+    const QSize canvasDisp = resolveLayerCanvasDisplaySize(*target);
+    const int cw = std::max(1, canvasDisp.width());
+    const int ch = std::max(1, canvasDisp.height());
+    if (static_cast<std::int64_t>(cw) * ch > kMaxInMemoryCanvasPixels) {
+      // Giant canvas (>64 MP): store only the painted patch at its canvas offset (zero 1.4 GB alloc!)
+      const QRect clipped = patch.dirtyRect.intersected(QRect(0, 0, cw, ch));
+      if (!clipped.isEmpty()) {
+        QImage tight = (clipped == patch.dirtyRect)
+                           ? patch.patchedRegion.copy()
+                           : patch.patchedRegion.copy(clipped.translated(-patch.dirtyRect.topLeft()));
+        newSurface = ImageSurface::fromDecodedImage(
+            std::move(tight), clipped.width(), clipped.height(), false, QStringLiteral("png"), 0);
+        target->offsetX = clipped.left();
+        target->offsetY = clipped.top();
+        target->canvasDisplayWidth = cw;
+        target->canvasDisplayHeight = ch;
       }
+    } else {
+      QImage blank(cw, ch, QImage::Format_ARGB32_Premultiplied);
+      blank.fill(Qt::transparent);
+
+      const QRect clipped = patch.dirtyRect.intersected(blank.rect());
+      if (!clipped.isEmpty()) {
+        const int srcOffX = clipped.left() - patch.dirtyRect.left();
+        const int srcOffY = clipped.top() - patch.dirtyRect.top();
+        const int copyW = std::min(clipped.width(), patch.patchedRegion.width() - srcOffX);
+        const int copyH = std::min(clipped.height(), patch.patchedRegion.height() - srcOffY);
+        for (int row = 0; row < copyH; ++row) {
+          const auto* src = reinterpret_cast<const std::uint32_t*>(
+                                patch.patchedRegion.constScanLine(srcOffY + row)) +
+                            srcOffX;
+          auto* dst =
+              reinterpret_cast<std::uint32_t*>(blank.scanLine(clipped.top() + row)) + clipped.left();
+          std::memcpy(dst, src, static_cast<std::size_t>(copyW) * sizeof(std::uint32_t));
+        }
+      }
+      newSurface = ImageSurface::fromDecodedImage(
+          std::move(blank), cw, ch, false, QStringLiteral("png"), 0);
+      target->offsetX = 0;
+      target->offsetY = 0;
     }
-    newSurface = ImageSurface::fromDecodedImage(
-        std::move(blank), w, h, false, QStringLiteral("png"), 0);
-    target->offsetX = 0;
-    target->offsetY = 0;
   }
 
   if (!newSurface || !newSurface->isValid()) {
     return false;
   }
 
+  report(QStringLiteral("正在提交修改记录..."), 0.92);
   target->kind = PaintingLayerKind::Image;
   target->surface = std::move(newSurface);
 
@@ -759,7 +839,13 @@ bool PaintingDocumentModel::applyLassoPolygon(
     const std::vector<QPointF>& points,
     LassoSelectionMode mode,
     bool antiAlias,
-    int featherPx) {
+    int featherPx,
+    const ProgressCallback& onProgress) {
+  auto report = [&](const QString& stage, double fraction) {
+    if (onProgress) {
+      onProgress(stage, fraction);
+    }
+  };
   const PaintingLayerRecord* active = activeLayer();
   if (!active) {
     return false;
@@ -771,6 +857,7 @@ bool PaintingDocumentModel::applyLassoPolygon(
     return false;
   }
 
+  report(QStringLiteral("正在光栅化并合并选区..."), 0.35);
   auto nextMask = SelectionMask::combineWithPolygon(
       present_.selectionMask, w, h, points, mode, antiAlias, featherPx);
   const bool hadMask = hasPixelSelection();
@@ -779,6 +866,7 @@ bool PaintingDocumentModel::applyLassoPolygon(
     return false;
   }
 
+  report(QStringLiteral("正在提交选区..."), 0.90);
   PaintingDocumentSnapshot next = present_;
   flattenFloatingIntoSnapshot(next);
   next.selectionMask = std::move(nextMask);
@@ -786,16 +874,32 @@ bool PaintingDocumentModel::applyLassoPolygon(
   return true;
 }
 
-bool PaintingDocumentModel::applyColorRangeSelection(const ColorRangeParams& params) {
+bool PaintingDocumentModel::applyColorRangeSelection(
+    const ColorRangeParams& params,
+    const ProgressCallback& onProgress) {
+  auto report = [&](const QString& stage, double fraction) {
+    if (onProgress) {
+      onProgress(stage, fraction);
+    }
+  };
   const PaintingLayerRecord* active = activeLayer();
   if (!active || !active->surface || !active->surface->isValid()) {
     return false;
   }
 
+  report(QStringLiteral("正在准备图像色彩数据..."), 0.12);
+  const QSize canvasSize = resolveLayerCanvasDisplaySize(*active);
   const QImage canvasImg = buildCanvasAlignedLayerImage(*active, &present_.floatingSelection);
+  report(QStringLiteral("正在计算色彩容差范围..."), 0.42);
   QImage maskImg = computeColorRangeMaskFullRes(canvasImg, params);
+  if (maskImg.size() != canvasSize && !maskImg.isNull()) {
+    report(QStringLiteral("正在映射至原图分辨率选区..."), 0.72);
+    maskImg = maskImg.scaled(canvasSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                  .convertToFormat(QImage::Format_Grayscale8);
+  }
+  report(QStringLiteral("正在生成选区轮廓..."), 0.88);
   auto nextMask = SelectionMask::fromGrayscaleMask(
-      std::move(maskImg), QPoint(0, 0), canvasImg.width(), canvasImg.height());
+      std::move(maskImg), QPoint(0, 0), canvasSize.width(), canvasSize.height());
   const bool hadMask = hasPixelSelection();
   const bool hasNext = (nextMask != nullptr && !nextMask->isEmpty());
   if (!hadMask && !hasNext) {
@@ -896,21 +1000,21 @@ bool PaintingDocumentModel::clearSelectedPixels() {
     return false;
   }
 
-  const QImage& srcImg = active->surface->fullImage();
-  const QRect layerRect(active->offsetX, active->offsetY, srcImg.width(), srcImg.height());
+  const QRect layerRect(
+      active->offsetX, active->offsetY, active->surface->displayWidth(), active->surface->displayHeight());
   const SelectionMask& mask = *present_.selectionMask;
   const QRect clipped = mask.bounds().intersected(layerRect);
-  if (clipped.isEmpty()) {
+  if (clipped.isEmpty() ||
+      static_cast<std::int64_t>(clipped.width()) * clipped.height() > kMaxInMemoryCanvasPixels) {
     return false;
   }
 
+  const QImage srcRegion = active->surface->readRegion(clipped.translated(-active->offsetX, -active->offsetY));
   QImage patched(clipped.size(), QImage::Format_ARGB32_Premultiplied);
   bool modified = false;
   for (int row = 0; row < clipped.height(); ++row) {
     const int cy = clipped.top() + row;
-    const auto* srcRow =
-        reinterpret_cast<const QRgb*>(srcImg.constScanLine(cy - active->offsetY)) +
-        (clipped.left() - active->offsetX);
+    const auto* srcRow = reinterpret_cast<const QRgb*>(srcRegion.constScanLine(row));
     auto* dstRow = reinterpret_cast<QRgb*>(patched.scanLine(row));
 
     for (int col = 0; col < clipped.width(); ++col) {
@@ -1022,20 +1126,24 @@ const PaintingLayerRecord* PaintingDocumentModel::layerViaSelection(bool cutFrom
     return nullptr;
   }
 
-  const QImage& srcImg = active->surface->fullImage();
-  const QRect layerRect(active->offsetX, active->offsetY, srcImg.width(), srcImg.height());
+  const QRect layerRect(
+      active->offsetX, active->offsetY, active->surface->displayWidth(), active->surface->displayHeight());
   const SelectionMask& mask = *present_.selectionMask;
   const QRect clipped = mask.bounds().intersected(layerRect);
-  if (clipped.isEmpty()) {
+  if (clipped.isEmpty() ||
+      static_cast<std::int64_t>(clipped.width()) * clipped.height() > kMaxInMemoryCanvasPixels) {
     return nullptr;
   }
 
   const QSize canvasSize = resolveLayerCanvasDisplaySize(*active);
+  const bool keepFullCanvasBounds =
+      !active->surface->isTiled() && active->offsetX == 0 && active->offsetY == 0 &&
+      QSize(active->surface->displayWidth(), active->surface->displayHeight()) == canvasSize &&
+      static_cast<std::int64_t>(canvasSize.width()) * canvasSize.height() <= kMaxInMemoryCanvasPixels;
   const QRect newLayerRect =
-      (active->offsetX == 0 && active->offsetY == 0 && srcImg.size() == canvasSize)
-          ? QRect(0, 0, canvasSize.width(), canvasSize.height())
-          : clipped;
+      keepFullCanvasBounds ? QRect(0, 0, canvasSize.width(), canvasSize.height()) : clipped;
 
+  const QImage srcRegion = active->surface->readRegion(clipped.translated(-active->offsetX, -active->offsetY));
   QImage extracted(newLayerRect.size(), QImage::Format_ARGB32_Premultiplied);
   extracted.fill(Qt::transparent);
 
@@ -1047,9 +1155,7 @@ const PaintingLayerRecord* PaintingDocumentModel::layerViaSelection(bool cutFrom
   bool anyVisiblePixel = false;
   for (int row = 0; row < clipped.height(); ++row) {
     const int cy = clipped.top() + row;
-    const auto* srcRow =
-        reinterpret_cast<const QRgb*>(srcImg.constScanLine(cy - active->offsetY)) +
-        (clipped.left() - active->offsetX);
+    const auto* srcRow = reinterpret_cast<const QRgb*>(srcRegion.constScanLine(row));
     auto* extRow =
         reinterpret_cast<QRgb*>(extracted.scanLine(cy - newLayerRect.top())) +
         (clipped.left() - newLayerRect.left());
@@ -1143,6 +1249,8 @@ const PaintingLayerRecord* PaintingDocumentModel::layerViaSelection(bool cutFrom
   newLayer.name = makeSequentialName(QStringLiteral("图层"), existingNames);
   newLayer.width = active->width;
   newLayer.height = active->height;
+  newLayer.canvasDisplayWidth = canvasSize.width();
+  newLayer.canvasDisplayHeight = canvasSize.height();
   newLayer.offsetX = newLayerRect.left();
   newLayer.offsetY = newLayerRect.top();
   newLayer.surface = std::move(extractedSurface);
@@ -1170,6 +1278,13 @@ QRect PaintingDocumentModel::activeContentBounds() const {
     return present_.selectionMask->bounds();
   }
   if (active->surface && active->surface->isValid()) {
+    if (active->surface->isTiled()) {
+      return QRect(
+          active->offsetX,
+          active->offsetY,
+          active->surface->displayWidth(),
+          active->surface->displayHeight());
+    }
     return computeOpaqueContentBounds(active->surface->fullImage())
         .translated(active->offsetX, active->offsetY);
   }
@@ -1218,15 +1333,22 @@ bool PaintingDocumentModel::moveActiveContent(int dx, int dy, bool duplicate) {
     }
 
     // First move of a selection: lift selected pixels into uncropped FloatingSelectionState
-    const QImage& srcImg = active->surface->fullImage();
-    const QRect layerRect(active->offsetX, active->offsetY, srcImg.width(), srcImg.height());
+    const QRect layerRect(
+        active->offsetX,
+        active->offsetY,
+        active->surface->displayWidth(),
+        active->surface->displayHeight());
     const QRect srcSelRect = mask.bounds().intersected(layerRect);
-    if (srcSelRect.isEmpty()) {
+    if (srcSelRect.isEmpty() ||
+        static_cast<std::int64_t>(srcSelRect.width()) * srcSelRect.height() >
+            kMaxInMemoryCanvasPixels) {
       next.selectionMask = mask.translated(dx, dy);
       commitState(std::move(next));
       return true;
     }
 
+    const QImage srcRegion =
+        active->surface->readRegion(srcSelRect.translated(-active->offsetX, -active->offsetY));
     QImage floating(srcSelRect.size(), QImage::Format_ARGB32_Premultiplied);
     QImage erasedPatch;
     if (!duplicate) {
@@ -1235,9 +1357,7 @@ bool PaintingDocumentModel::moveActiveContent(int dx, int dy, bool duplicate) {
 
     for (int row = 0; row < srcSelRect.height(); ++row) {
       const int cy = srcSelRect.top() + row;
-      const auto* sRow =
-          reinterpret_cast<const QRgb*>(srcImg.constScanLine(cy - active->offsetY)) +
-          (srcSelRect.left() - active->offsetX);
+      const auto* sRow = reinterpret_cast<const QRgb*>(srcRegion.constScanLine(row));
       auto* fRow = reinterpret_cast<QRgb*>(floating.scanLine(row));
       QRgb* eRow = !duplicate ? reinterpret_cast<QRgb*>(erasedPatch.scanLine(row)) : nullptr;
 
@@ -1383,6 +1503,14 @@ QImage PaintingDocumentModel::buildLayerTargetImage(const QString& layerId) cons
   return buildCanvasAlignedLayerImage(*layer, &present_.floatingSelection);
 }
 
+QSize PaintingDocumentModel::layerCanvasDisplaySize(const QString& layerId) const {
+  const PaintingLayerRecord* layer = findLayerById(layerId);
+  if (!layer) {
+    return {};
+  }
+  return resolveLayerCanvasDisplaySize(*layer);
+}
+
 QImage PaintingDocumentModel::buildCloneSourceImage(CloneSampleMode sampleMode) const {
   const PaintingLayerRecord* active = activeLayer();
   if (!active) {
@@ -1397,6 +1525,9 @@ QImage PaintingDocumentModel::buildCloneSourceImage(CloneSampleMode sampleMode) 
   const QSize canvasSize = resolveLayerCanvasDisplaySize(*active);
   const int canvasW = canvasSize.width();
   const int canvasH = canvasSize.height();
+  if (static_cast<std::int64_t>(canvasW) * canvasH > kMaxInMemoryCanvasPixels) {
+    return {};
+  }
 
   QImage composite(canvasW, canvasH, QImage::Format_ARGB32_Premultiplied);
   composite.fill(Qt::transparent);
@@ -1469,6 +1600,10 @@ QImage PaintingDocumentModel::buildUnderlayImage() const {
   }
 
   const QSize canvasSize = resolveLayerCanvasDisplaySize(*active);
+  if (static_cast<std::int64_t>(canvasSize.width()) * canvasSize.height() >
+      kMaxInMemoryCanvasPixels) {
+    return {};
+  }
   QImage underlay(canvasSize.width(), canvasSize.height(), QImage::Format_ARGB32_Premultiplied);
   underlay.fill(Qt::transparent);
   QPainter painter(&underlay);
@@ -1478,6 +1613,94 @@ QImage PaintingDocumentModel::buildUnderlayImage() const {
     painter.drawImage(layer->offsetX, layer->offsetY, layer->surface->fullImage());
   }
   return underlay;
+}
+
+QImage PaintingDocumentModel::readCompositeRegion(
+    const QRect& canvasRect,
+    CloneSampleMode sampleMode) const {
+  if (canvasRect.isEmpty()) {
+    return {};
+  }
+  const PaintingLayerRecord* active = activeLayer();
+  if (!active) {
+    return {};
+  }
+
+  auto compositeLayerInto = [&](const PaintingLayerRecord& layer, QPainter& painter) {
+    if (layer.surface && layer.surface->isValid()) {
+      const QRect layerRect(
+          layer.offsetX, layer.offsetY, layer.surface->displayWidth(), layer.surface->displayHeight());
+      const QRect overlap = canvasRect.intersected(layerRect);
+      if (!overlap.isEmpty()) {
+        const QImage slice = layer.surface->readRegion(overlap.translated(-layer.offsetX, -layer.offsetY));
+        if (!slice.isNull()) {
+          painter.drawImage(overlap.topLeft() - canvasRect.topLeft(), slice);
+        }
+      }
+    }
+    if (present_.floatingSelection.isActive() && present_.floatingSelection.layerId == layer.id) {
+      const QRect flRect = present_.floatingSelection.currentRect();
+      const QRect overlap = canvasRect.intersected(flRect);
+      if (!overlap.isEmpty()) {
+        painter.drawImage(
+            overlap.topLeft() - canvasRect.topLeft(),
+            present_.floatingSelection.pixels,
+            overlap.translated(-flRect.topLeft()));
+      }
+    }
+  };
+
+  if (sampleMode == CloneSampleMode::CurrentLayer) {
+    const bool hasFloat =
+        present_.floatingSelection.isActive() && present_.floatingSelection.layerId == active->id;
+    if (active->surface && active->surface->isValid() && !hasFloat) {
+      const QRect layerRect(
+          active->offsetX,
+          active->offsetY,
+          active->surface->displayWidth(),
+          active->surface->displayHeight());
+      if (layerRect.contains(canvasRect)) {
+        return active->surface->readRegion(canvasRect.translated(-active->offsetX, -active->offsetY));
+      }
+    }
+    QImage out(canvasRect.size(), QImage::Format_ARGB32_Premultiplied);
+    out.fill(Qt::transparent);
+    QPainter p(&out);
+    p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+    compositeLayerInto(*active, p);
+    return out;
+  }
+
+  // CloneSampleMode::AllLayers: composite only `canvasRect` across layers (O(canvasRect) RAM!)
+  QImage out(canvasRect.size(), QImage::Format_ARGB32_Premultiplied);
+  out.fill(Qt::transparent);
+  QPainter p(&out);
+  p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+
+  const std::size_t activeGroupIdx = findGroupIndexForLayer(present_, active->id);
+  bool drewAnyInGroup = false;
+  if (activeGroupIdx < present_.groups.size()) {
+    for (const auto& layer : present_.groups[activeGroupIdx].layers) {
+      if ((layer.surface && layer.surface->isValid()) ||
+          (present_.floatingSelection.isActive() &&
+           present_.floatingSelection.layerId == layer.id)) {
+        compositeLayerInto(layer, p);
+        drewAnyInGroup = true;
+      }
+    }
+  }
+  if (!drewAnyInGroup) {
+    for (const auto& group : present_.groups) {
+      for (const auto& layer : group.layers) {
+        if ((layer.surface && layer.surface->isValid()) ||
+            (present_.floatingSelection.isActive() &&
+             present_.floatingSelection.layerId == layer.id)) {
+          compositeLayerInto(layer, p);
+        }
+      }
+    }
+  }
+  return out;
 }
 
 void PaintingDocumentModel::selectLayer(const QString& layerId, LayerSelectionModifiers modifiers) {

@@ -10,12 +10,16 @@
 #include <QTransform>
 
 #include <array>
+#include <list>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
+#include "core/imaging/ColorManagement.h"
 #include "core/imaging/ImageSurface.h"
 #include "core/imaging/SelectionMask.h"
+#include "core/imaging/TiledImagePyramid.h"
 #include "pages/painting-restoration/PaintingTypes.h"
 #include "pages/painting-restoration/ViewportCamera.h"
 
@@ -36,6 +40,7 @@ struct CanvasOverlayState {
   std::optional<QPointF> samplePointImg;
   std::optional<QPointF> previewSourceImg;
   QImage cloneSourceImage;
+  QPoint cloneSourceOriginImg;
 
   // Photoshop Lasso & Marching Ants overlay state
   std::shared_ptr<const SelectionMask> selectionMask;
@@ -108,6 +113,10 @@ class PaintingGpuSurface : public QOpenGLWidget, protected QOpenGLFunctions_3_3_
 
   // Queues an incremental Level-0 dirty patch for glTexSubImage2D upload on the next frame.
   void uploadDirtyRect(const QRect& dirtyRect, const QImage& regionPixels);
+
+  // Live stroke overlay for out-of-core tiled BigTIFF Clone Stamp strokes (drawn above streamed tiles).
+  void setLiveStrokeOverlay(const QRect& rectImg, const QImage& pixels);
+  void clearLiveStrokeOverlay();
 
   void setViewState(
       const ArtboardRect& artboardLocal,
@@ -191,8 +200,43 @@ class PaintingGpuSurface : public QOpenGLWidget, protected QOpenGLFunctions_3_3_
     QImage pixels;
   };
 
+  struct StreamedGpuTileKey {
+    const TiledImagePyramid* pyramid = nullptr;
+    std::uint64_t dirtyRev = 0;
+    int level = 0;
+    int tx = 0;
+    int ty = 0;
+
+    bool operator==(const StreamedGpuTileKey& o) const noexcept {
+      return pyramid == o.pyramid && dirtyRev == o.dirtyRev && level == o.level && tx == o.tx &&
+             ty == o.ty;
+    }
+  };
+
+  struct StreamedGpuTileKeyHash {
+    std::size_t operator()(const StreamedGpuTileKey& k) const noexcept {
+      const std::uint64_t a = reinterpret_cast<std::uintptr_t>(k.pyramid);
+      const std::uint64_t b = k.dirtyRev;
+      const std::uint64_t c = (static_cast<std::uint64_t>(k.level) << 40) ^
+                              (static_cast<std::uint64_t>(k.tx) << 20) ^
+                              static_cast<std::uint64_t>(k.ty);
+      return static_cast<std::size_t>((a * 0x9e3779b97f4a7c15ULL) ^ (b * 0xbf58476d1ce4e5b9ULL) ^
+                                      (c * 0x94d049bb133111ebULL));
+    }
+  };
+
+  struct StreamedGpuTileEntry {
+    GLuint textureId = 0;
+    int width = 0;
+    int height = 0;
+  };
+
   void cleanupGlResources();
   void destroyGrid(TextureGrid& grid);
+  void destroyStreamedTileCache();
+  void destroyLiveStrokeTexture();
+  void destroyDisplayLutTexture();
+  void uploadDisplayLutTexture();
   void destroySelectionTexture();
   void uploadSelectionMaskTexture(const SelectionMask& mask);
   void uploadFullImageToGrid(const QImage& image, TextureGrid& grid);
@@ -208,7 +252,10 @@ class PaintingGpuSurface : public QOpenGLWidget, protected QOpenGLFunctions_3_3_
       const TextureGrid& grid,
       bool allowPixelGrid,
       double dpr,
-      const QPointF& offsetImg = {});
+      const QPointF& offsetImg = {},
+      bool stretchToCanvas = false);
+  bool drawTiledSurfaceStreamed(double dpr, const QPointF& offsetImg);
+  void drawLiveStrokeOverlay(double dpr);
 
   bool glInitialized_ = false;
   bool glFailed_ = false;
@@ -242,10 +289,27 @@ class PaintingGpuSurface : public QOpenGLWidget, protected QOpenGLFunctions_3_3_
   int locSelStepImg_ = -1;
   int locSelWSign_ = -1;
   int locSelSrcBounds_ = -1;
+  int locDisplayLut_ = -1;
+  int locUseDisplayLut_ = -1;
   int locTex_ = -1;
+
+  GLuint displayLutTex_ = 0;
+  bool displayLutActive_ = false;
 
   TextureGrid activeGrid_;
   TextureGrid underlayGrid_;
+
+  // GPU LRU tile texture cache for Out-of-Core multi-GB BigTIFF streaming (~256 MB VRAM cap)
+  static constexpr std::size_t kMaxStreamedGpuTiles = 256;
+  std::list<std::pair<StreamedGpuTileKey, StreamedGpuTileEntry>> streamedTileLru_;
+  std::unordered_map<
+      StreamedGpuTileKey,
+      std::list<std::pair<StreamedGpuTileKey, StreamedGpuTileEntry>>::iterator,
+      StreamedGpuTileKeyHash>
+      streamedTileMap_;
+  std::uint64_t tileRequestGeneration_ = 0;
+  int lastStreamLevel_ = -1;
+  QRect lastStreamTileRange_;
 
   GLuint selectionTex_ = 0;
   std::shared_ptr<const SelectionMask> pendingSelectionMask_;
@@ -270,6 +334,13 @@ class PaintingGpuSurface : public QOpenGLWidget, protected QOpenGLFunctions_3_3_
   QImage pendingUnderlay_;
   bool underlayNeedsUpload_ = false;
   std::vector<PendingPatch> pendingPatches_;
+
+  // Live Clone Stamp stroke overlay for tiled BigTIFF surfaces
+  GLuint liveStrokeTex_ = 0;
+  QRect liveStrokeRectImg_;
+  QImage pendingLiveStrokeImage_;
+  QRect pendingLiveStrokeRectImg_;
+  bool liveStrokeNeedsUpload_ = false;
 
   ArtboardRect artboardLocal_;
   double zoomScale_ = 1.0;

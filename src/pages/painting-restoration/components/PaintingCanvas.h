@@ -66,6 +66,7 @@ class PaintingCanvas : public QFrame {
   void setCloneStampActive(bool active);
   void setCloneStampOptions(const CloneStampUiOptions& options);
   void setCloneSources(QImage sampleSource, QImage underlayImage);
+  void setCloneSourceReader(PixelRegionReader reader);
   void clearCloneSample();
   std::optional<QPointF> cloneSamplePoint() const { return cloneEngine_.samplePoint(); }
 
@@ -175,6 +176,8 @@ class PaintingCanvas : public QFrame {
   QPointF viewportToImage(const QPointF& vpPos, const ArtboardRect& artboard) const;
   CanvasOverlayState buildOverlayState(const ArtboardRect& artboard, const QPointF& origin) const;
   QImage buildCurrentTargetBaseImage() const;
+  PixelRegionReader makeTargetRegionReader() const;
+  PixelRegionReader makeEffectiveSourceRegionReader() const;
 
   void invalidateViewportCache();
   void invalidateCpuAntsCache();
@@ -209,6 +212,13 @@ class PaintingCanvas : public QFrame {
   bool viewportCacheValid_ = false;
   bool committingStrokePatch_ = false;
 
+  // CPU fallback out-of-core BigTIFF tile streaming state
+  std::uint64_t cpuStreamGen_ = 1;
+  int cpuLastStreamLevel_ = -1;
+  QRect cpuLastStreamTileRange_;
+  QRect cpuPendingCommitRect_;
+  QImage cpuPendingCommitImage_;
+
   // CPU fallback O(viewport) screen-space marching ants edge cache
   const SelectionMask* cpuAntsMaskPtr_ = nullptr;
   QRectF cpuAntsArtboardRect_;
@@ -235,6 +245,7 @@ class PaintingCanvas : public QFrame {
   QPointF cursorPos_;
   CloneStampEngine cloneEngine_;
   QImage cloneSourceImage_;
+  PixelRegionReader cloneSourceReader_;
   QImage underlayImage_;
 
   // Lasso & pixel selection state

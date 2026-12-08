@@ -2,7 +2,7 @@
 
 namespace xuandu {
 
-inline constexpr double kMinViewportZoom = 0.05;
+inline constexpr double kMinViewportZoom = 0.01;
 inline constexpr double kMaxViewportZoom = 32.0;
 inline constexpr int kViewportFitPaddingPx = 24;
 inline constexpr double kPixelatedZoomThreshold = 2.0;

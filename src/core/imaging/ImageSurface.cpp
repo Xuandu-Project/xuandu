@@ -1,7 +1,10 @@
 #include "core/imaging/ImageSurface.h"
 
+#include <QPainter>
+
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 
@@ -12,6 +15,7 @@ namespace xuandu {
 namespace {
 
 constexpr int kMinMipEdge = 256;
+std::atomic<std::uint64_t> gNextDirtyTileRevision{1};
 
 }  // namespace
 
@@ -108,6 +112,83 @@ std::shared_ptr<const ImageSurface> ImageSurface::fromDecodedImage(
   return surface;
 }
 
+std::shared_ptr<const ImageSurface> ImageSurface::fromTiledPyramid(
+    std::shared_ptr<TiledImagePyramid> pyramid,
+    QString format) {
+  if (!pyramid || pyramid->overviewImage().isNull() || pyramid->width() <= 0 ||
+      pyramid->height() <= 0) {
+    return nullptr;
+  }
+
+  QImage overview = pyramid->overviewImage();
+  if (overview.format() != QImage::Format_ARGB32_Premultiplied) {
+    overview = overview.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+  }
+
+  auto surface = std::make_shared<ImageSurface>();
+  surface->tiledPyramid_ = std::move(pyramid);
+  surface->originalWidth_ = surface->tiledPyramid_->width();
+  surface->originalHeight_ = surface->tiledPyramid_->height();
+  surface->isProxy_ = false;  // Full 1:1 native resolution via Out-of-Core TiledImagePyramid!
+  surface->format_ = std::move(format);
+  surface->fileSizeBytes_ = surface->tiledPyramid_->fileSizeBytes();
+
+  surface->mipLevels_.push_back(overview);
+  QImage current = overview;
+  while (std::max(current.width(), current.height()) > kMinMipEdge * 2) {
+    current = halveImageBox2x2(current);
+    surface->mipLevels_.push_back(current);
+  }
+
+  const QImage& thumbSource = surface->mipLevels_.back();
+  if (std::max(thumbSource.width(), thumbSource.height()) > kLayerThumbnailMaxEdge) {
+    surface->thumbnail_ = thumbSource.scaled(
+        kLayerThumbnailMaxEdge,
+        kLayerThumbnailMaxEdge,
+        Qt::KeepAspectRatio,
+        Qt::SmoothTransformation);
+  } else {
+    surface->thumbnail_ = thumbSource;
+  }
+
+  return surface;
+}
+
+QImage ImageSurface::getTileCached(const TileKey& key) const {
+  if (dirtyTiles_) {
+    auto it = dirtyTiles_->find(key);
+    if (it != dirtyTiles_->end()) {
+      return it->second;
+    }
+  }
+  return tiledPyramid_ ? tiledPyramid_->tryGetCachedTile(key) : QImage{};
+}
+
+QImage ImageSurface::getTileSync(const TileKey& key) const {
+  if (dirtyTiles_) {
+    auto it = dirtyTiles_->find(key);
+    if (it != dirtyTiles_->end()) {
+      return it->second;
+    }
+  }
+  return tiledPyramid_ ? tiledPyramid_->getTileSync(key) : QImage{};
+}
+
+QImage ImageSurface::readRegion(const QRect& regionL0) const {
+  if (!isValid() || regionL0.isEmpty()) {
+    return {};
+  }
+  if (tiledPyramid_) {
+    return tiledPyramid_->readRegionSync(regionL0, dirtyTiles_.get());
+  }
+  const QImage& full = mipLevels_.front();
+  const QRect clipped = regionL0.intersected(full.rect());
+  if (clipped.isEmpty()) {
+    return {};
+  }
+  return full.copy(clipped);
+}
+
 std::shared_ptr<const ImageSurface> ImageSurface::withPatchedRegion(
     const QRect& dirtyRect,
     const QImage& patchedRegion) const {
@@ -115,14 +196,166 @@ std::shared_ptr<const ImageSurface> ImageSurface::withPatchedRegion(
     return nullptr;
   }
 
+  const QImage patch = (patchedRegion.format() == QImage::Format_ARGB32_Premultiplied)
+                           ? patchedRegion
+                           : patchedRegion.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+
+  // Out-of-Core Tiled path: Copy-on-Write sparse 512x512 dirty tiles + overview patch (~1-4 MB per stroke!)
+  if (tiledPyramid_) {
+    const QRect clipped = dirtyRect.intersected(QRect(0, 0, displayWidth(), displayHeight()));
+    if (clipped.isEmpty()) {
+      return nullptr;
+    }
+
+    auto next = std::make_shared<ImageSurface>(*this);
+    auto nextDirty = dirtyTiles_ ? std::make_shared<DirtyTileMap>(*dirtyTiles_)
+                                 : std::make_shared<DirtyTileMap>();
+    // Globally monotonic revision prevents GPU tile-cache key collisions after Undo -> new branch edit!
+    next->dirtyTileRevision_ = gNextDirtyTileRevision.fetch_add(1, std::memory_order_relaxed);
+
+    const int tx0 = clipped.left() / kPyramidTileSize;
+    const int tx1 = (clipped.left() + clipped.width() - 1) / kPyramidTileSize;
+    const int ty0 = clipped.top() / kPyramidTileSize;
+    const int ty1 = (clipped.top() + clipped.height() - 1) / kPyramidTileSize;
+
+    for (int ty = ty0; ty <= ty1; ++ty) {
+      for (int tx = tx0; tx <= tx1; ++tx) {
+        const TileKey key{0, tx, ty};
+        QImage tile = getTileSync(key);
+        if (tile.isNull()) {
+          const QRect tr = tiledPyramid_->tileRectInLevel(0, tx, ty);
+          tile = QImage(tr.size(), QImage::Format_ARGB32_Premultiplied);
+          tile.fill(Qt::transparent);
+        } else {
+          tile.detach();
+        }
+        const QRect tileRect(tx * kPyramidTileSize, ty * kPyramidTileSize, tile.width(), tile.height());
+        const QRect overlap = clipped.intersected(tileRect);
+        if (overlap.isEmpty()) {
+          continue;
+        }
+        const int srcX = overlap.left() - dirtyRect.left();
+        const int srcY = overlap.top() - dirtyRect.top();
+        const int dstX = overlap.left() - tileRect.left();
+        const int dstY = overlap.top() - tileRect.top();
+        const int copyW = std::min(overlap.width(), patch.width() - srcX);
+        const int copyH = std::min(overlap.height(), patch.height() - srcY);
+        for (int r = 0; r < copyH; ++r) {
+          std::memcpy(
+              tile.scanLine(dstY + r) + dstX * 4,
+              patch.constScanLine(srcY + r) + srcX * 4,
+              static_cast<std::size_t>(copyW) * 4);
+        }
+        (*nextDirty)[key] = std::move(tile);
+      }
+    }
+
+    // Regenerate affected intermediate pyramid levels (1 .. overviewLevel - 1) from updated children
+    QRect curRect = clipped;
+    for (int lvl = 1; lvl < tiledPyramid_->overviewLevel(); ++lvl) {
+      const int x0 = curRect.left() / 2;
+      const int y0 = curRect.top() / 2;
+      const int x1 = (curRect.left() + curRect.width() + 1) / 2;
+      const int y1 = (curRect.top() + curRect.height() + 1) / 2;
+      curRect = QRect(x0, y0, std::max(1, x1 - x0), std::max(1, y1 - y0));
+
+      const int ltx0 = curRect.left() / kPyramidTileSize;
+      const int ltx1 = (curRect.left() + curRect.width() - 1) / kPyramidTileSize;
+      const int lty0 = curRect.top() / kPyramidTileSize;
+      const int lty1 = (curRect.top() + curRect.height() - 1) / kPyramidTileSize;
+      for (int ty = lty0; ty <= lty1; ++ty) {
+        for (int tx = ltx0; tx <= ltx1; ++tx) {
+          const QRect lr = tiledPyramid_->tileRectInLevel(lvl, tx, ty);
+          const int childW =
+              std::min(tiledPyramid_->levelWidth(lvl - 1) - tx * 2 * kPyramidTileSize, lr.width() * 2);
+          const int childH =
+              std::min(tiledPyramid_->levelHeight(lvl - 1) - ty * 2 * kPyramidTileSize, lr.height() * 2);
+          if (childW <= 0 || childH <= 0) {
+            continue;
+          }
+          QImage assembled(childW, childH, QImage::Format_ARGB32_Premultiplied);
+          assembled.fill(Qt::transparent);
+          for (int dy = 0; dy < 2; ++dy) {
+            for (int dx = 0; dx < 2; ++dx) {
+              const TileKey cKey{lvl - 1, tx * 2 + dx, ty * 2 + dy};
+              if (cKey.tx >= tiledPyramid_->tileCols(lvl - 1) ||
+                  cKey.ty >= tiledPyramid_->tileRows(lvl - 1)) {
+                continue;
+              }
+              QImage child;
+              if (auto it = nextDirty->find(cKey); it != nextDirty->end()) {
+                child = it->second;
+              } else {
+                child = tiledPyramid_->getTileSync(cKey);
+              }
+              if (child.isNull()) {
+                continue;
+              }
+              const int ox = dx * kPyramidTileSize;
+              const int oy = dy * kPyramidTileSize;
+              const int cw = std::min(child.width(), childW - ox);
+              const int ch = std::min(child.height(), childH - oy);
+              for (int r = 0; r < ch; ++r) {
+                std::memcpy(
+                    assembled.scanLine(oy + r) + ox * 4,
+                    child.constScanLine(r),
+                    static_cast<std::size_t>(cw) * 4);
+              }
+            }
+          }
+          QImage halved = halveImageBox2x2(assembled);
+          if (halved.width() != lr.width() || halved.height() != lr.height()) {
+            halved = halved.copy(0, 0, lr.width(), lr.height());
+          }
+          (*nextDirty)[TileKey{lvl, tx, ty}] = std::move(halved);
+        }
+      }
+    }
+
+    next->dirtyTiles_ = std::move(nextDirty);
+
+    // Also patch the resident overview image & its mipmap chain so zoomed-out view updates immediately
+    QImage& ov = next->mipLevels_.front();
+    ov.detach();
+    const double sx = static_cast<double>(ov.width()) / std::max(1, displayWidth());
+    const double sy = static_cast<double>(ov.height()) / std::max(1, displayHeight());
+    const QRectF ovDst(
+        clipped.left() * sx, clipped.top() * sy, clipped.width() * sx, clipped.height() * sy);
+    const QRectF patchSrc(
+        clipped.left() - dirtyRect.left(),
+        clipped.top() - dirtyRect.top(),
+        clipped.width(),
+        clipped.height());
+    {
+      QPainter p(&ov);
+      p.setCompositionMode(QPainter::CompositionMode_Source);
+      p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+      p.drawImage(ovDst, patch, patchSrc);
+    }
+    QRect ovDirty = ovDst.toAlignedRect().intersected(ov.rect());
+    for (std::size_t level = 1; level < next->mipLevels_.size(); ++level) {
+      next->mipLevels_[level].detach();
+      ovDirty = halveImageBox2x2DirtyRegion(
+          next->mipLevels_[level - 1], ovDirty, next->mipLevels_[level]);
+    }
+
+    const QImage& thumbSource = next->mipLevels_.back();
+    if (std::max(thumbSource.width(), thumbSource.height()) > kLayerThumbnailMaxEdge) {
+      next->thumbnail_ = thumbSource.scaled(
+          kLayerThumbnailMaxEdge,
+          kLayerThumbnailMaxEdge,
+          Qt::KeepAspectRatio,
+          Qt::SmoothTransformation);
+    } else {
+      next->thumbnail_ = thumbSource;
+    }
+    return next;
+  }
+
   const QRect clipped = dirtyRect.intersected(mipLevels_.front().rect());
   if (clipped.isEmpty()) {
     return nullptr;
   }
-
-  const QImage patch = (patchedRegion.format() == QImage::Format_ARGB32_Premultiplied)
-                           ? patchedRegion
-                           : patchedRegion.convertToFormat(QImage::Format_ARGB32_Premultiplied);
 
   auto next = std::make_shared<ImageSurface>(*this);
 

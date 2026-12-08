@@ -5,6 +5,8 @@
 #include <QRect>
 
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -12,6 +14,11 @@
 #include "pages/painting-restoration/PaintingTypes.h"
 
 namespace xuandu {
+
+class SelectionMask;
+
+// On-demand region reader returning ARGB32_Premultiplied pixels for any canvas-space rectangle.
+using PixelRegionReader = std::function<QImage(const QRect&)>;
 
 inline constexpr int kMinCloneBrushSizePx = 1;
 inline constexpr int kMaxCloneBrushSizePx = 300;
@@ -60,6 +67,16 @@ class CloneStampEngine {
       const QPointF& startDestPoint,
       const QImage& selectionMask = {});
 
+  // Starts an interactive out-of-core stroke using on-demand 256x256 tile readers (for 10 GB+ BigTIFFs).
+  // Allocates O(touched tiles) memory only; never allocates full-canvas buffers!
+  QRect beginStrokeTiled(
+      int canvasWidth,
+      int canvasHeight,
+      PixelRegionReader targetReader,
+      PixelRegionReader sourceReader,
+      const QPointF& startDestPoint,
+      std::shared_ptr<const SelectionMask> selectionMask = {});
+
   // Continues the active stroke, returning the newly dirtied rect.
   QRect continueStroke(const QPointF& nextDestPoint);
 
@@ -87,8 +104,17 @@ class CloneStampEngine {
     int originY = 0;
     int width = 0;
     int height = 0;
-    std::vector<std::uint32_t> pixels;    // Premultiplied ARGB32
-    std::vector<std::uint8_t> coverage;   // Accumulated flow coverage [0..255]
+    std::vector<std::uint32_t> origPixels;  // Immutable pre-stroke ARGB32_Premultiplied
+    std::vector<std::uint32_t> pixels;      // Working ARGB32_Premultiplied
+    std::vector<std::uint8_t> coverage;     // Accumulated flow coverage [0..255]
+  };
+
+  struct SourceTile {
+    int originX = 0;
+    int originY = 0;
+    int width = 0;
+    int height = 0;
+    std::vector<std::uint32_t> pixels;      // Cached ARGB32_Premultiplied source tile
   };
 
   static std::uint64_t makeTileKey(int tx, int ty) {
@@ -98,6 +124,7 @@ class CloneStampEngine {
 
   void ensureDabKernel();
   StrokeTile& getOrCreateTile(int tx, int ty);
+  const SourceTile& getOrCreateSourceTile(int tx, int ty) const;
   QRect stampDab(const QPointF& destCenter);
 
   CloneStampUiOptions options_;
@@ -112,10 +139,16 @@ class CloneStampEngine {
 
   // Active stroke state (lazy tiles only — zero full-image working buffer!)
   bool strokeActive_ = false;
+  int canvasWidth_ = 0;
+  int canvasHeight_ = 0;
   QImage baseImage_;
   QImage sourceImage_;
   QImage selectionMask_;
+  PixelRegionReader targetReader_;
+  PixelRegionReader sourceReader_;
+  std::shared_ptr<const SelectionMask> selectionMaskObj_;
   std::unordered_map<std::uint64_t, StrokeTile> tiles_;
+  mutable std::unordered_map<std::uint64_t, SourceTile> sourceTiles_;
   QRect strokeDirtyBounds_;
   QPointF strokeOffset_;
   QPointF lastDabPos_;

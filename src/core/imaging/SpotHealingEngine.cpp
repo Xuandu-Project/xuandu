@@ -15,6 +15,8 @@
 #include <thread>
 #include <vector>
 
+#include "core/imaging/SelectionMask.h"
+
 namespace xuandu {
 
 namespace {
@@ -197,7 +199,8 @@ std::vector<float> rasterizeStrokeSoftMask(
     const std::vector<QPointF>& points,
     int sizePx,
     int hardness,
-    const QImage& selectionMask) {
+    const QImage& selectionMask,
+    const SelectionMask* selectionMaskObj = nullptr) {
   const int w = roiRect.width();
   const int h = roiRect.height();
   std::vector<float> softMask(static_cast<std::size_t>(w) * h, 0.0f);
@@ -292,6 +295,18 @@ std::vector<float> rasterizeStrokeSoftMask(
         } else {
           mRow[x] *= (selRow[imgX] / 255.0f);
         }
+      }
+    }
+  } else if (selectionMaskObj != nullptr && !selectionMaskObj->isEmpty()) {
+    for (int y = 0; y < h; ++y) {
+      const int imgY = roiRect.top() + y;
+      float* mRow = &softMask[static_cast<std::size_t>(y) * w];
+      for (int x = 0; x < w; ++x) {
+        if (mRow[x] <= 0.0f) {
+          continue;
+        }
+        const std::uint8_t m = selectionMaskObj->alphaAt(roiRect.left() + x, imgY);
+        mRow[x] *= (m / 255.0f);
       }
     }
   }
@@ -556,11 +571,14 @@ std::vector<std::uint8_t> buildValidPatchCenters(const RoiRgb& roi, int patchR) 
   return validCenters;
 }
 
-// Fast 5x5 integer perceptual patch distance (3*dR^2 + 6*dG^2 + dB^2) with per-row early exit.
-inline int patchDistance5x5Int(
+// Fast 5x5 integer perceptual + luminance-gradient patch distance with per-row early exit.
+// Combining RGB (3:6:1) with local gradients (Gx, Gy) aligns both silk weave phase & structural edges!
+inline int patchDistance5x5GradInt(
     const std::uint8_t* qR,
     const std::uint8_t* qG,
     const std::uint8_t* qB,
+    const std::uint8_t* qGx,
+    const std::uint8_t* qGy,
     int w,
     int ax,
     int ay,
@@ -574,15 +592,21 @@ inline int patchDistance5x5Int(
     const std::uint8_t* ar = qR + baseA;
     const std::uint8_t* ag = qG + baseA;
     const std::uint8_t* ab = qB + baseA;
+    const std::uint8_t* agx = qGx + baseA;
+    const std::uint8_t* agy = qGy + baseA;
     const std::uint8_t* br = qR + baseB;
     const std::uint8_t* bg = qG + baseB;
     const std::uint8_t* bb = qB + baseB;
+    const std::uint8_t* bgx = qGx + baseB;
+    const std::uint8_t* bgy = qGy + baseB;
 
     for (int k = 0; k < 5; ++k) {
       const int dr = static_cast<int>(ar[k]) - static_cast<int>(br[k]);
       const int dg = static_cast<int>(ag[k]) - static_cast<int>(bg[k]);
       const int db = static_cast<int>(ab[k]) - static_cast<int>(bb[k]);
-      dist += 3 * dr * dr + 6 * dg * dg + db * db;
+      const int dgx = static_cast<int>(agx[k]) - static_cast<int>(bgx[k]);
+      const int dgy = static_cast<int>(agy[k]) - static_cast<int>(bgy[k]);
+      dist += 3 * dr * dr + 6 * dg * dg + db * db + 2 * (dgx * dgx + dgy * dgy);
     }
     if (dist >= bestSoFar) {
       return dist;
@@ -693,24 +717,48 @@ void runMultiScalePatchMatch(RoiRgb& baseRoi) {
       continue;
     }
 
-    // Quantized uint8 RGB buffers for ultra-fast integer 5x5 distance
+    // Quantized uint8 RGB + luminance-gradient buffers for fast structure/weave-aware 5x5 matching
     std::vector<std::uint8_t> qR(totalPx);
     std::vector<std::uint8_t> qG(totalPx);
     std::vector<std::uint8_t> qB(totalPx);
+    std::vector<std::uint8_t> qGx(totalPx, 128);
+    std::vector<std::uint8_t> qGy(totalPx, 128);
     auto refreshQuantized = [&]() {
       for (std::size_t i = 0; i < totalPx; ++i) {
         qR[i] = clampU8(roi.r[i]);
         qG[i] = clampU8(roi.g[i]);
         qB[i] = clampU8(roi.b[i]);
       }
+      parallelForRange(0, h, 32, [&](int yStart, int yEnd, int) {
+        for (int y = yStart; y < yEnd; ++y) {
+          const int ym = std::max(0, y - 1);
+          const int yp = std::min(h - 1, y + 1);
+          for (int x = 0; x < w; ++x) {
+            const int xm = std::max(0, x - 1);
+            const int xp = std::min(w - 1, x + 1);
+            const std::size_t iL = static_cast<std::size_t>(y * w + xm);
+            const std::size_t iR = static_cast<std::size_t>(y * w + xp);
+            const std::size_t iU = static_cast<std::size_t>(ym * w + x);
+            const std::size_t iD = static_cast<std::size_t>(yp * w + x);
+            const int lumL = (3 * qR[iL] + 6 * qG[iL] + qB[iL]) / 10;
+            const int lumR = (3 * qR[iR] + 6 * qG[iR] + qB[iR]) / 10;
+            const int lumU = (3 * qR[iU] + 6 * qG[iU] + qB[iU]) / 10;
+            const int lumD = (3 * qR[iD] + 6 * qG[iD] + qB[iD]) / 10;
+            const std::size_t idx = static_cast<std::size_t>(y * w + x);
+            qGx[idx] = static_cast<std::uint8_t>(std::clamp(128 + (lumR - lumL) / 2, 0, 255));
+            qGy[idx] = static_cast<std::uint8_t>(std::clamp(128 + (lumD - lumU) / 2, 0, 255));
+          }
+        }
+      });
     };
-    refreshQuantized();
 
     std::vector<int> nnfX(totalPx, 0);
     std::vector<int> nnfY(totalPx, 0);
     std::vector<int> nnfDist(totalPx, std::numeric_limits<int>::max());
 
-    // Initialize NNF from coarser level (2x upscaled) or random valid source pool
+    // Initialize NNF from coarser level (2x upscaled) or random valid source pool, AND seed hole
+    // pixels directly with 1:1 texture from the upscaled NNF so fine-level E-step never matches
+    // crisp source patches against blurry bilinear upsampling!
     parallelForRange(actMinY, actMaxY + 1, 24, [&](int yStart, int yEnd, int tid) {
       std::uint32_t rng = 0x9e3779b9u ^ static_cast<std::uint32_t>(tid * 2654435761u + lvl * 97);
       for (int y = yStart; y < yEnd; ++y) {
@@ -737,30 +785,54 @@ void runMultiScalePatchMatch(RoiRgb& baseRoi) {
             nnfX[idx] = pick % w;
             nnfY[idx] = pick / w;
           }
-          nnfDist[idx] = patchDistance5x5Int(
-              qR.data(), qG.data(), qB.data(), w, x, y, nnfX[idx], nnfY[idx],
-              std::numeric_limits<int>::max());
         }
       }
     });
 
-    // Coarse-to-fine work budget:
-    // - Coarse levels (lvl >= 2): full global search (tiny grid, <0.5 ms)
-    // - Mid level (lvl == 1): 2 EM passes, medium search window
-    // - Finest level (lvl == 0): 1 EM pass, parallel banded local refinement (radius 16)
-    const int emPasses = (lvl == 0) ? 1 : ((lvl == 1) ? 2 : 4);
-    const int pmIters = (lvl == 0) ? 2 : ((lvl == 1) ? 3 : 4);
+    // NNF-guided crisp texture seeding for fine levels (replaces blurry bilinear upsample in hole!)
+    if (prevW > 0 && prevH > 0) {
+      const int holeCount = static_cast<int>(holeList.size());
+      for (int k = 0; k < holeCount; ++k) {
+        const std::size_t idx = static_cast<std::size_t>(holeList[static_cast<std::size_t>(k)]);
+        if (active[idx]) {
+          const std::size_t sIdx = static_cast<std::size_t>(nnfY[idx] * w + nnfX[idx]);
+          if (roi.validSrc[sIdx]) {
+            roi.r[idx] = roi.r[sIdx];
+            roi.g[idx] = roi.g[sIdx];
+            roi.b[idx] = roi.b[sIdx];
+          }
+        }
+      }
+    }
+
+    refreshQuantized();
+    parallelForRange(actMinY, actMaxY + 1, 24, [&](int yStart, int yEnd, int) {
+      for (int y = yStart; y < yEnd; ++y) {
+        for (int x = actMinX; x <= actMaxX; ++x) {
+          const std::size_t idx = static_cast<std::size_t>(y * w + x);
+          if (active[idx]) {
+            nnfDist[idx] = patchDistance5x5GradInt(
+                qR.data(), qG.data(), qB.data(), qGx.data(), qGy.data(), w, x, y,
+                nnfX[idx], nnfY[idx], std::numeric_limits<int>::max());
+          }
+        }
+      }
+    });
+
+    // Coarse-to-fine work budget (Photoshop Content-Aware quality):
+    // - Coarse levels (lvl >= 2): 4 EM passes, full ROI global search
+    // - Mid level (lvl == 1): 3 EM passes, wide search window
+    // - Finest level (lvl == 0): 3 EM passes with unbroken full-region propagation to lock 1:1 weave phase!
+    const int emPasses = (lvl == 0) ? 3 : ((lvl == 1) ? 3 : 4);
+    const int pmIters = (lvl == 0) ? 3 : ((lvl == 1) ? 3 : 4);
     const int maxSearchR =
-        (lvl == 0) ? 8 : ((lvl == 1) ? std::min(std::max(w, h), 48) : std::max(w, h));
-    const int bandChunk = (lvl == 0) ? 16 : 999999;  // Parallelize full-res E-step across cores!
+        (lvl == 0) ? std::min(std::max(w, h), 48)
+                   : ((lvl == 1) ? std::min(std::max(w, h), 64) : std::max(w, h));
 
     std::vector<float> patchWeight(totalPx, 0.0f);
-    std::vector<float> nextR;
-    std::vector<float> nextG;
-    std::vector<float> nextB;
-    nextR.resize(holeList.size());
-    nextG.resize(holeList.size());
-    nextB.resize(holeList.size());
+    std::vector<float> nextR(holeList.size());
+    std::vector<float> nextG(holeList.size());
+    std::vector<float> nextB(holeList.size());
 
     for (int em = 0; em < emPasses; ++em) {
       if (em > 0) {
@@ -770,148 +842,241 @@ void runMultiScalePatchMatch(RoiRgb& baseRoi) {
             for (int x = actMinX; x <= actMaxX; ++x) {
               const std::size_t idx = static_cast<std::size_t>(y * w + x);
               if (active[idx]) {
-                nnfDist[idx] = patchDistance5x5Int(
-                    qR.data(), qG.data(), qB.data(), w, x, y, nnfX[idx], nnfY[idx],
-                    std::numeric_limits<int>::max());
+                nnfDist[idx] = patchDistance5x5GradInt(
+                    qR.data(), qG.data(), qB.data(), qGx.data(), qGy.data(), w, x, y,
+                    nnfX[idx], nnfY[idx], std::numeric_limits<int>::max());
               }
             }
           }
         });
       }
 
-      // E-step: PatchMatch propagation + exponentially shrinking random search
+      // E-step: Unbroken full-region PatchMatch propagation (H + V + diagonal coherence) + random search
       for (int iter = 0; iter < pmIters; ++iter) {
         const bool forward = ((iter & 1) == 0);
         const int xStart = forward ? actMinX : actMaxX;
         const int xEnd = forward ? (actMaxX + 1) : (actMinX - 1);
         const int xStep = forward ? 1 : -1;
+        const int yStart = forward ? actMinY : actMaxY;
+        const int yEnd = forward ? (actMaxY + 1) : (actMinY - 1);
+        const int yStep = forward ? 1 : -1;
 
-        parallelForRange(actMinY, actMaxY + 1, bandChunk, [&](int bandY0, int bandY1, int tid) {
-          std::uint32_t rng =
-              0x85ebca6bu ^ static_cast<std::uint32_t>(tid * 2246822519u + iter * 3266489917u + em);
-          const int yStart = forward ? bandY0 : (bandY1 - 1);
-          const int yEnd = forward ? bandY1 : (bandY0 - 1);
-          const int yStep = forward ? 1 : -1;
+        std::uint32_t rng = 0x85ebca6bu ^ static_cast<std::uint32_t>(
+                                              lvl * 2246822519u + iter * 3266489917u + em * 97u);
 
-          for (int y = yStart; y != yEnd; y += yStep) {
-            for (int x = xStart; x != xEnd; x += xStep) {
-              const std::size_t idx = static_cast<std::size_t>(y * w + x);
-              if (!active[idx]) {
-                continue;
-              }
-              int bestX = nnfX[idx];
-              int bestY = nnfY[idx];
-              int bestD = nnfDist[idx];
-
-              auto tryCandidate = [&](int cx, int cy) {
-                if (cx < kPatchR || cy < kPatchR || cx >= w - kPatchR || cy >= h - kPatchR) {
-                  return;
-                }
-                if (!validCenters[static_cast<std::size_t>(cy * w + cx)]) {
-                  return;
-                }
-                const int d = patchDistance5x5Int(
-                    qR.data(), qG.data(), qB.data(), w, x, y, cx, cy, bestD);
-                if (d < bestD) {
-                  bestD = d;
-                  bestX = cx;
-                  bestY = cy;
-                }
-              };
-
-              // Horizontal & vertical propagation (clamped strictly inside this thread's band)
-              const int nx = x - xStep;
-              if (nx >= actMinX && nx <= actMaxX && active[static_cast<std::size_t>(y * w + nx)]) {
-                const std::size_t nIdx = static_cast<std::size_t>(y * w + nx);
-                tryCandidate(nnfX[nIdx] + xStep, nnfY[nIdx]);
-              }
-              const int ny = y - yStep;
-              if (ny >= bandY0 && ny < bandY1 && active[static_cast<std::size_t>(ny * w + x)]) {
-                const std::size_t nIdx = static_cast<std::size_t>(ny * w + x);
-                tryCandidate(nnfX[nIdx], nnfY[nIdx] + yStep);
-              }
-
-              // Shrinking random search window
-              for (int sr = maxSearchR; sr >= 1; sr >>= 1) {
-                const int span = sr * 2 + 1;
-                const int rx =
-                    bestX + static_cast<int>(xorshift32(rng) % static_cast<std::uint32_t>(span)) - sr;
-                const int ry =
-                    bestY + static_cast<int>(xorshift32(rng) % static_cast<std::uint32_t>(span)) - sr;
-                tryCandidate(rx, ry);
-              }
-
-              nnfX[idx] = bestX;
-              nnfY[idx] = bestY;
-              nnfDist[idx] = bestD;
+        for (int y = yStart; y != yEnd; y += yStep) {
+          for (int x = xStart; x != xEnd; x += xStep) {
+            const std::size_t idx = static_cast<std::size_t>(y * w + x);
+            if (!active[idx]) {
+              continue;
             }
+            int bestX = nnfX[idx];
+            int bestY = nnfY[idx];
+            int bestD = nnfDist[idx];
+
+            auto tryCandidate = [&](int cx, int cy, bool coherentBonus) {
+              if (cx < kPatchR || cy < kPatchR || cx >= w - kPatchR || cy >= h - kPatchR) {
+                return;
+              }
+              if (!validCenters[static_cast<std::size_t>(cy * w + cx)]) {
+                return;
+              }
+              const int thresh = coherentBonus ? (bestD + (bestD / 16) + 1) : bestD;
+              const int d = patchDistance5x5GradInt(
+                  qR.data(), qG.data(), qB.data(), qGx.data(), qGy.data(), w, x, y, cx, cy, thresh);
+              if (coherentBonus ? (d * 100 < bestD * 96) : (d < bestD)) {
+                bestD = d;
+                bestX = cx;
+                bestY = cy;
+              }
+            };
+
+            // Horizontal, vertical, and diagonal propagation across the full active region
+            const int nx = x - xStep;
+            const int ny = y - yStep;
+            const bool hasNx =
+                (nx >= actMinX && nx <= actMaxX && active[static_cast<std::size_t>(y * w + nx)]);
+            const bool hasNy =
+                (ny >= actMinY && ny <= actMaxY && active[static_cast<std::size_t>(ny * w + x)]);
+            if (hasNx) {
+              const std::size_t nIdx = static_cast<std::size_t>(y * w + nx);
+              tryCandidate(nnfX[nIdx] + xStep, nnfY[nIdx], true);
+            }
+            if (hasNy) {
+              const std::size_t nIdx = static_cast<std::size_t>(ny * w + x);
+              tryCandidate(nnfX[nIdx], nnfY[nIdx] + yStep, true);
+            }
+            if (hasNx && hasNy && active[static_cast<std::size_t>(ny * w + nx)]) {
+              const std::size_t nIdx = static_cast<std::size_t>(ny * w + nx);
+              tryCandidate(nnfX[nIdx] + xStep, nnfY[nIdx] + yStep, true);
+            }
+
+            // Shrinking random search window
+            for (int sr = maxSearchR; sr >= 1; sr >>= 1) {
+              const int span = sr * 2 + 1;
+              const int rx =
+                  bestX + static_cast<int>(xorshift32(rng) % static_cast<std::uint32_t>(span)) - sr;
+              const int ry =
+                  bestY + static_cast<int>(xorshift32(rng) % static_cast<std::uint32_t>(span)) - sr;
+              tryCandidate(rx, ry, false);
+            }
+
+            nnfX[idx] = bestX;
+            nnfY[idx] = bestY;
+            nnfDist[idx] = bestD;
           }
-        });
+        }
       }
 
-      // Precompute fast Cauchy similarity weights (zero std::exp()!)
-      // Scaled for integer distance (10x perceptual sum over 25 pixels -> 250x meanSqErr)
-      const float invScale = (lvl == 0) ? (1.0f / 45000.0f) : (1.0f / 110000.0f);
+      // Sharp cubic similarity weights favoring exact matches over mismatched patches
+      const float invScale = (lvl == 0) ? (1.0f / 22000.0f) : (1.0f / 75000.0f);
       parallelForRange(actMinY, actMaxY + 1, 32, [&](int yStart, int yEnd, int) {
         for (int y = yStart; y < yEnd; ++y) {
           for (int x = actMinX; x <= actMaxX; ++x) {
             const std::size_t idx = static_cast<std::size_t>(y * w + x);
             if (active[idx]) {
-              const float normErr = static_cast<float>(nnfDist[idx]) * invScale;
-              patchWeight[idx] = 1.0f / (1.0f + normErr * normErr);
+              const float t = 1.0f + static_cast<float>(nnfDist[idx]) * invScale;
+              patchWeight[idx] = 1.0f / (t * t * t);
             }
           }
         }
       });
 
-      // M-step: Lock-free parallel GATHER voting (each hole pixel gathers from its covering 5x5 anchors)
+      // M-step:
+      // - On coarse levels (lvl > 0): weighted gather voting stabilizes global structure & tone.
+      // - On full-res (lvl == 0): Coherent Shift-Cluster Consensus selects the dominant coherent
+      //   source shift among the 25 covering anchors instead of averaging out-of-phase weaves,
+      //   preserving 100% razor-sharp 1:1 antique silk weave & paper grain!
       const int holeCount = static_cast<int>(holeList.size());
+      const bool useCoherentDominantShift = (lvl == 0);
+      const bool finalCrispPass = (lvl == 0 && em == emPasses - 1);
+
       parallelForRange(0, holeCount, 1024, [&](int s, int e, int) {
+        struct ShiftCluster {
+          int sx = 0;
+          int sy = 0;
+          float w = 0.0f;
+        };
+        ShiftCluster clusters[25];
+
         for (int k = s; k < e; ++k) {
           const int tIdxInt = holeList[static_cast<std::size_t>(k)];
           const int tx = tIdxInt % w;
           const int ty = tIdxInt / w;
-
-          float sumR = 0.0f;
-          float sumG = 0.0f;
-          float sumB = 0.0f;
-          float sumW = 0.0f;
 
           const int ay0 = std::max(actMinY, ty - kPatchR);
           const int ay1 = std::min(actMaxY, ty + kPatchR);
           const int ax0 = std::max(actMinX, tx - kPatchR);
           const int ax1 = std::min(actMaxX, tx + kPatchR);
 
-          for (int ay = ay0; ay <= ay1; ++ay) {
-            const int dy = ty - ay;
-            const int aRow = ay * w;
-            for (int ax = ax0; ax <= ax1; ++ax) {
-              const std::size_t aIdx = static_cast<std::size_t>(aRow + ax);
-              if (!active[aIdx]) {
-                continue;
-              }
-              const int dx = tx - ax;
-              const int sx = nnfX[aIdx] + dx;
-              const int sy = nnfY[aIdx] + dy;
-              const std::size_t sIdx = static_cast<std::size_t>(sy * w + sx);
-              const float wt = patchWeight[aIdx];
-              sumR += roi.r[sIdx] * wt;
-              sumG += roi.g[sIdx] * wt;
-              sumB += roi.b[sIdx] * wt;
-              sumW += wt;
-            }
-          }
+          if (useCoherentDominantShift) {
+            int numClusters = 0;
+            float avgR = 0.0f;
+            float avgG = 0.0f;
+            float avgB = 0.0f;
+            float totalW = 0.0f;
 
-          if (sumW > 0.0f) {
-            const float invW = 1.0f / sumW;
-            nextR[static_cast<std::size_t>(k)] = sumR * invW;
-            nextG[static_cast<std::size_t>(k)] = sumG * invW;
-            nextB[static_cast<std::size_t>(k)] = sumB * invW;
+            for (int ay = ay0; ay <= ay1; ++ay) {
+              const int dy = ty - ay;
+              const int aRow = ay * w;
+              for (int ax = ax0; ax <= ax1; ++ax) {
+                const std::size_t aIdx = static_cast<std::size_t>(aRow + ax);
+                if (!active[aIdx]) {
+                  continue;
+                }
+                const int dx = tx - ax;
+                const int sx = nnfX[aIdx] + dx;
+                const int sy = nnfY[aIdx] + dy;
+                const float wt = patchWeight[aIdx];
+
+                if (!finalCrispPass) {
+                  const std::size_t sIdx = static_cast<std::size_t>(sy * w + sx);
+                  avgR += roi.r[sIdx] * wt;
+                  avgG += roi.g[sIdx] * wt;
+                  avgB += roi.b[sIdx] * wt;
+                  totalW += wt;
+                }
+
+                // Exact integer source coordinate consensus (anchors agreeing on the exact shift!)
+                int found = -1;
+                for (int c = 0; c < numClusters; ++c) {
+                  if (clusters[c].sx == sx && clusters[c].sy == sy) {
+                    found = c;
+                    break;
+                  }
+                }
+                if (found >= 0) {
+                  clusters[found].w += wt;
+                } else if (numClusters < 25) {
+                  clusters[numClusters++] = {sx, sy, wt};
+                }
+              }
+            }
+
+            if (numClusters > 0) {
+              int bestC = 0;
+              for (int c = 1; c < numClusters; ++c) {
+                if (clusters[c].w > clusters[bestC].w) {
+                  bestC = c;
+                }
+              }
+              const std::size_t winIdx =
+                  static_cast<std::size_t>(clusters[bestC].sy * w + clusters[bestC].sx);
+              if (finalCrispPass || totalW <= 0.0f) {
+                // 100% unblurred 1:1 original texture pixel from the dominant coherent patch!
+                nextR[static_cast<std::size_t>(k)] = roi.r[winIdx];
+                nextG[static_cast<std::size_t>(k)] = roi.g[winIdx];
+                nextB[static_cast<std::size_t>(k)] = roi.b[winIdx];
+              } else {
+                // Intermediate pass: 85% dominant coherent texture + 15% soft guide for smooth convergence
+                const float invW = 1.0f / totalW;
+                nextR[static_cast<std::size_t>(k)] = 0.85f * roi.r[winIdx] + 0.15f * (avgR * invW);
+                nextG[static_cast<std::size_t>(k)] = 0.85f * roi.g[winIdx] + 0.15f * (avgG * invW);
+                nextB[static_cast<std::size_t>(k)] = 0.85f * roi.b[winIdx] + 0.15f * (avgB * invW);
+              }
+            } else {
+              const std::size_t tIdx = static_cast<std::size_t>(tIdxInt);
+              nextR[static_cast<std::size_t>(k)] = roi.r[tIdx];
+              nextG[static_cast<std::size_t>(k)] = roi.g[tIdx];
+              nextB[static_cast<std::size_t>(k)] = roi.b[tIdx];
+            }
           } else {
-            const std::size_t tIdx = static_cast<std::size_t>(tIdxInt);
-            nextR[static_cast<std::size_t>(k)] = roi.r[tIdx];
-            nextG[static_cast<std::size_t>(k)] = roi.g[tIdx];
-            nextB[static_cast<std::size_t>(k)] = roi.b[tIdx];
+            float sumR = 0.0f;
+            float sumG = 0.0f;
+            float sumB = 0.0f;
+            float sumW = 0.0f;
+
+            for (int ay = ay0; ay <= ay1; ++ay) {
+              const int dy = ty - ay;
+              const int aRow = ay * w;
+              for (int ax = ax0; ax <= ax1; ++ax) {
+                const std::size_t aIdx = static_cast<std::size_t>(aRow + ax);
+                if (!active[aIdx]) {
+                  continue;
+                }
+                const int dx = tx - ax;
+                const int sx = nnfX[aIdx] + dx;
+                const int sy = nnfY[aIdx] + dy;
+                const std::size_t sIdx = static_cast<std::size_t>(sy * w + sx);
+                const float wt = patchWeight[aIdx];
+                sumR += roi.r[sIdx] * wt;
+                sumG += roi.g[sIdx] * wt;
+                sumB += roi.b[sIdx] * wt;
+                sumW += wt;
+              }
+            }
+
+            if (sumW > 0.0f) {
+              const float invW = 1.0f / sumW;
+              nextR[static_cast<std::size_t>(k)] = sumR * invW;
+              nextG[static_cast<std::size_t>(k)] = sumG * invW;
+              nextB[static_cast<std::size_t>(k)] = sumB * invW;
+            } else {
+              const std::size_t tIdx = static_cast<std::size_t>(tIdxInt);
+              nextR[static_cast<std::size_t>(k)] = roi.r[tIdx];
+              nextG[static_cast<std::size_t>(k)] = roi.g[tIdx];
+              nextB[static_cast<std::size_t>(k)] = roi.b[tIdx];
+            }
           }
         }
       });
@@ -1553,6 +1718,11 @@ void SpotHealingEngine::beginStroke(
   }
   targetBase_ = ensurePremultipliedArgb32(targetBase);
   sourceImage_ = ensurePremultipliedArgb32(sourceImage);
+  canvasWidth_ = sourceImage_.width();
+  canvasHeight_ = sourceImage_.height();
+  targetReader_ = {};
+  sourceReader_ = {};
+  selectionMaskObj_.reset();
   if (!selectionMask.isNull() && selectionMask.size() == targetBase_.size()) {
     selectionMask_ = (selectionMask.format() == QImage::Format_Grayscale8)
                          ? selectionMask
@@ -1560,6 +1730,29 @@ void SpotHealingEngine::beginStroke(
   } else {
     selectionMask_ = {};
   }
+  strokePoints_.clear();
+  strokePoints_.push_back(startPoint);
+  strokeActive_ = true;
+}
+
+void SpotHealingEngine::beginStrokeTiled(
+    int canvasWidth,
+    int canvasHeight,
+    PixelRegionReader targetReader,
+    PixelRegionReader sourceReader,
+    const QPointF& startPoint,
+    std::shared_ptr<const SelectionMask> selectionMask) {
+  if (canvasWidth <= 0 || canvasHeight <= 0 || !targetReader || !sourceReader) {
+    return;
+  }
+  targetBase_ = {};
+  sourceImage_ = {};
+  selectionMask_ = {};
+  canvasWidth_ = canvasWidth;
+  canvasHeight_ = canvasHeight;
+  targetReader_ = std::move(targetReader);
+  sourceReader_ = std::move(sourceReader);
+  selectionMaskObj_ = std::move(selectionMask);
   strokePoints_.clear();
   strokePoints_.push_back(startPoint);
   strokeActive_ = true;
@@ -1579,27 +1772,46 @@ void SpotHealingEngine::continueStroke(const QPointF& nextPoint) {
 
 void SpotHealingEngine::cancelStroke() {
   strokeActive_ = false;
+  canvasWidth_ = 0;
+  canvasHeight_ = 0;
   targetBase_ = {};
   sourceImage_ = {};
   selectionMask_ = {};
+  targetReader_ = {};
+  sourceReader_ = {};
+  selectionMaskObj_.reset();
   strokePoints_.clear();
 }
 
-CloneStrokePatch SpotHealingEngine::endStrokeAndHeal() {
-  if (!strokeActive_ || strokePoints_.empty() || targetBase_.isNull() || sourceImage_.isNull()) {
+CloneStrokePatch SpotHealingEngine::endStrokeAndHeal(const ProgressCallback& onProgress) {
+  auto report = [&](const QString& stage, double fraction) {
+    if (onProgress) {
+      onProgress(stage, fraction);
+    }
+  };
+  const bool hasInMemory = (!targetBase_.isNull() && !sourceImage_.isNull());
+  const bool hasTiled = (canvasWidth_ > 0 && canvasHeight_ > 0 && targetReader_ && sourceReader_);
+  if (!strokeActive_ || strokePoints_.empty() || (!hasInMemory && !hasTiled)) {
     cancelStroke();
     return {};
   }
 
+  report(QStringLiteral("正在准备修复区域..."), 0.08);
+
+  const int imgW = hasInMemory ? sourceImage_.width() : canvasWidth_;
+  const int imgH = hasInMemory ? sourceImage_.height() : canvasHeight_;
   const QImage targetBase = std::move(targetBase_);
   const QImage sourceImage = std::move(sourceImage_);
   const QImage selectionMask = std::move(selectionMask_);
+  const PixelRegionReader targetReader = std::move(targetReader_);
+  const PixelRegionReader sourceReader = std::move(sourceReader_);
+  const std::shared_ptr<const SelectionMask> selectionMaskObj = std::move(selectionMaskObj_);
   const std::vector<QPointF> points = std::move(strokePoints_);
   strokeActive_ = false;
+  canvasWidth_ = 0;
+  canvasHeight_ = 0;
   strokePoints_.clear();
 
-  const int imgW = sourceImage.width();
-  const int imgH = sourceImage.height();
   const double radius = options_.sizePx * 0.5;
   const int padBrush = static_cast<int>(std::ceil(radius)) + 2;
 
@@ -1633,8 +1845,18 @@ CloneStrokePatch SpotHealingEngine::endStrokeAndHeal() {
 
   const int rw = roiRect.width();
   const int rh = roiRect.height();
-  const std::vector<float> softMask =
-      rasterizeStrokeSoftMask(roiRect, points, options_.sizePx, options_.hardness, selectionMask);
+  report(QStringLiteral("正在生成笔迹蒙版..."), 0.16);
+  const std::vector<float> softMask = rasterizeStrokeSoftMask(
+      roiRect, points, options_.sizePx, options_.hardness, selectionMask, selectionMaskObj.get());
+
+  QImage roiSourceTile;
+  if (!hasInMemory) {
+    report(QStringLiteral("正在从大图读取局部瓦片..."), 0.24);
+    roiSourceTile = ensurePremultipliedArgb32(sourceReader(roiRect));
+    if (roiSourceTile.isNull() || roiSourceTile.width() != rw || roiSourceTile.height() != rh) {
+      return {};
+    }
+  }
 
   RoiRgb roi;
   roi.w = rw;
@@ -1653,7 +1875,10 @@ CloneStrokePatch SpotHealingEngine::endStrokeAndHeal() {
 
   for (int y = 0; y < rh; ++y) {
     const auto* srcRow =
-        reinterpret_cast<const QRgb*>(sourceImage.constScanLine(roiRect.top() + y)) + roiRect.left();
+        hasInMemory
+            ? (reinterpret_cast<const QRgb*>(sourceImage.constScanLine(roiRect.top() + y)) +
+               roiRect.left())
+            : reinterpret_cast<const QRgb*>(roiSourceTile.constScanLine(y));
     for (int x = 0; x < rw; ++x) {
       const std::size_t idx = static_cast<std::size_t>(y * rw + x);
       const QRgb px = srcRow[x];
@@ -1691,29 +1916,44 @@ CloneStrokePatch SpotHealingEngine::endStrokeAndHeal() {
 
   switch (options_.type) {
     case SpotHealingType::ContentAware:
+      report(QStringLiteral("正在执行内容识别纹理匹配..."), 0.36);
       runMultiScalePatchMatch(roi);
       break;
     case SpotHealingType::ProximityMatch:
+      report(QStringLiteral("正在搜索近似纹理区域..."), 0.36);
       if (!runProximityMatch(roi)) {
         runMultiScalePatchMatch(roi);
       }
       break;
     case SpotHealingType::CreateTexture:
+      report(QStringLiteral("正在合成局部纹理..."), 0.36);
       runCreateTexture(roi);
       break;
   }
 
+  report(QStringLiteral("正在执行泊松无缝融合..."), 0.72);
   applyPoissonSeamlessBlendMultigrid(roi, origR, origG, origB);
 
   const QRect dirtyRoi(dirtyMinX, dirtyMinY, dirtyMaxX - dirtyMinX + 1, dirtyMaxY - dirtyMinY + 1);
   const QRect dirtyImg = dirtyRoi.translated(roiRect.topLeft());
 
+  report(QStringLiteral("正在合成修复结果..."), 0.90);
+  QImage dirtyBaseTile;
+  if (!hasInMemory) {
+    dirtyBaseTile = ensurePremultipliedArgb32(targetReader(dirtyImg));
+    if (dirtyBaseTile.isNull() || dirtyBaseTile.size() != dirtyImg.size()) {
+      return {};
+    }
+  }
+
   QImage patched(dirtyImg.size(), QImage::Format_ARGB32_Premultiplied);
   for (int row = 0; row < dirtyImg.height(); ++row) {
     const int ry = dirtyRoi.top() + row;
     const auto* baseRow =
-        reinterpret_cast<const QRgb*>(targetBase.constScanLine(dirtyImg.top() + row)) +
-        dirtyImg.left();
+        hasInMemory
+            ? (reinterpret_cast<const QRgb*>(targetBase.constScanLine(dirtyImg.top() + row)) +
+               dirtyImg.left())
+            : reinterpret_cast<const QRgb*>(dirtyBaseTile.constScanLine(row));
     auto* outRow = reinterpret_cast<QRgb*>(patched.scanLine(row));
 
     for (int col = 0; col < dirtyImg.width(); ++col) {

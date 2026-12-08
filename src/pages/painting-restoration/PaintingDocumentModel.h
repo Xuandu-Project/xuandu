@@ -28,8 +28,10 @@ struct PaintingLayerRecord {
   QString sourcePath;
   int width = kDefaultBlankCanvasWidth;
   int height = kDefaultBlankCanvasHeight;
-  int offsetX = 0;  // Non-destructive top-left X of `surface` in canvas coordinates
-  int offsetY = 0;  // Non-destructive top-left Y of `surface` in canvas coordinates
+  int canvasDisplayWidth = 0;   // Working display-pixel canvas width (equals proxy width when isProxy)
+  int canvasDisplayHeight = 0;  // Working display-pixel canvas height (equals proxy height when isProxy)
+  int offsetX = 0;              // Non-destructive top-left X of `surface` in display-canvas coordinates
+  int offsetY = 0;              // Non-destructive top-left Y of `surface` in display-canvas coordinates
   std::shared_ptr<const ImageSurface> surface;
 };
 
@@ -96,6 +98,9 @@ class PaintingDocumentModel {
   const PaintingLayerRecord* activeLayer() const;
   const PaintingLayerRecord* findLayerById(const QString& layerId) const;
   const PaintingGroupRecord* findGroupById(const QString& groupId) const;
+  QSize layerCanvasDisplaySize(const QString& layerId) const;
+
+  using ProgressCallback = std::function<void(const QString& stage, double fraction)>;
 
   // Photoshop core operations (each pushes an undoable snapshot)
   const PaintingLayerRecord* createNewLayer();
@@ -108,15 +113,21 @@ class PaintingDocumentModel {
   bool deleteLayers(const std::vector<QString>& layerIds);
   int appendImageLayers(const std::vector<ImageLoadResult>& loadedResults);
   bool commitLayerImage(const QString& layerId, QImage updatedImage);
-  bool commitLayerPatch(const QString& layerId, const CloneStrokePatch& patch);
+  bool commitLayerPatch(
+      const QString& layerId,
+      const CloneStrokePatch& patch,
+      const ProgressCallback& onProgress = {});
 
   // Photoshop Lasso / pixel selection operations (each pushes an undoable snapshot)
   bool applyLassoPolygon(
       const std::vector<QPointF>& points,
       LassoSelectionMode mode,
       bool antiAlias,
-      int featherPx);
-  bool applyColorRangeSelection(const ColorRangeParams& params);
+      int featherPx,
+      const ProgressCallback& onProgress = {});
+  bool applyColorRangeSelection(
+      const ColorRangeParams& params,
+      const ProgressCallback& onProgress = {});
   bool selectAllSelection();
   bool clearPixelSelection();
   bool invertPixelSelection();
@@ -134,6 +145,9 @@ class PaintingDocumentModel {
   QImage buildLayerTargetImage(const QString& layerId) const;
   QImage buildCloneSourceImage(CloneSampleMode sampleMode) const;
   QImage buildUnderlayImage() const;
+
+  // On-demand region composite for Clone Stamp & Spot Healing on giant (10 GB+) tiled BigTIFFs.
+  QImage readCompositeRegion(const QRect& canvasRect, CloneSampleMode sampleMode) const;
 
   // Photoshop selection operations (Click / Ctrl+Click / Shift+Click / Group header click)
   void selectLayer(const QString& layerId, LayerSelectionModifiers modifiers = {});

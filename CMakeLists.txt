@@ -19,6 +19,8 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS
   OpenGL
   OpenGLWidgets
 )
+find_package(TIFF REQUIRED)
+find_package(lcms2 CONFIG REQUIRED)
 
 qt_standard_project_setup()
 
@@ -52,6 +54,8 @@ endif()
 add_library(xuandu_imaging STATIC
   src/core/imaging/CloneStampEngine.h
   src/core/imaging/CloneStampEngine.cpp
+  src/core/imaging/ColorManagement.h
+  src/core/imaging/ColorManagement.cpp
   src/core/imaging/ColorRangeEngine.h
   src/core/imaging/ColorRangeEngine.cpp
   src/core/imaging/GpuProbe.h
@@ -64,6 +68,8 @@ add_library(xuandu_imaging STATIC
   src/core/imaging/SelectionMask.cpp
   src/core/imaging/SpotHealingEngine.h
   src/core/imaging/SpotHealingEngine.cpp
+  src/core/imaging/TiledImagePyramid.h
+  src/core/imaging/TiledImagePyramid.cpp
   src/core/imaging/ViewportResampler.h
   src/core/imaging/ViewportResampler.cpp
   src/pages/painting-restoration/PaintingTypes.h
@@ -74,7 +80,12 @@ add_library(xuandu_imaging STATIC
 target_link_libraries(xuandu_imaging PUBLIC
   xuandu_core
   Qt6::Gui
+  TIFF::TIFF
+  lcms2::lcms2
 )
+if(WIN32)
+  target_link_libraries(xuandu_imaging PRIVATE gdi32)
+endif()
 
 # 桌面 UI 壳层与页面模块
 add_library(xuandu_app STATIC
@@ -84,6 +95,8 @@ add_library(xuandu_app STATIC
   src/app/MainWindow.cpp
   src/components/ImageProgressDialog.h
   src/components/ImageProgressDialog.cpp
+  src/components/TaskProgressRunner.h
+  src/components/TaskProgressRunner.cpp
   src/pages/home/HomePage.h
   src/pages/home/HomePage.cpp
   src/pages/painting-restoration/PaintingWorkspace.h
@@ -133,6 +146,6 @@ if(BUILD_TESTING)
   add_executable(xuandu_painting_tests
     tests/painting_workspace_test.cpp
   )
-  target_link_libraries(xuandu_painting_tests PRIVATE xuandu_app)
+  target_link_libraries(xuandu_painting_tests PRIVATE xuandu_app TIFF::TIFF)
   add_test(NAME xuandu_painting_tests COMMAND xuandu_painting_tests)
 endif()

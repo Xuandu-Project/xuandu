@@ -14,6 +14,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPixmap>
+#include <QPointer>
 #include <QPolygonF>
 #include <QPushButton>
 #include <QResizeEvent>
@@ -28,8 +29,11 @@
 #include <cmath>
 
 #include "app/AppTheme.h"
+#include "components/TaskProgressRunner.h"
+#include "core/imaging/ColorManagement.h"
 #include "core/imaging/GpuProbe.h"
 #include "core/imaging/ImageLoader.h"
+#include "core/imaging/TiledImagePyramid.h"
 #include "core/imaging/ViewportResampler.h"
 #include "pages/painting-restoration/components/PaintingGpuSurface.h"
 
@@ -562,21 +566,21 @@ int PaintingCanvas::displayHeight() const {
 }
 
 int PaintingCanvas::canvasWidth() const {
-  if (canvasOverrideWidth_ > 0) {
-    return canvasOverrideWidth_;
-  }
   if (surface_ && surface_->isValid()) {
     return surface_->originalWidth();
+  }
+  if (canvasOverrideWidth_ > 0) {
+    return canvasOverrideWidth_;
   }
   return blankWidth_;
 }
 
 int PaintingCanvas::canvasHeight() const {
-  if (canvasOverrideHeight_ > 0) {
-    return canvasOverrideHeight_;
-  }
   if (surface_ && surface_->isValid()) {
     return surface_->originalHeight();
+  }
+  if (canvasOverrideHeight_ > 0) {
+    return canvasOverrideHeight_;
   }
   return blankHeight_;
 }
@@ -617,6 +621,30 @@ CanvasOverlayState PaintingCanvas::buildOverlayState(
     state.previewSourceImg = cloneEngine_.previewSourcePoint(viewportToImage(cursorPos_, artboard));
   }
   state.cloneSourceImage = cloneSourceImage_;
+  state.cloneSourceOriginImg = QPoint(0, 0);
+  if (state.cloneStampActive && state.cursorInside && !state.spaceOrPanning && !state.altHeld &&
+      !state.strokeActive && state.previewSourceImg.has_value() && state.cloneSourceImage.isNull() &&
+      displayWidth() > 0 && displayHeight() > 0) {
+    // Out-of-core BigTIFF Show Overlay: read only the tiny brush circle patch (< 304x304 px)!
+    const int pad = static_cast<int>(std::ceil(state.brushSizePx * 0.5)) + 2;
+    const int cx = static_cast<int>(std::floor(state.previewSourceImg->x()));
+    const int cy = static_cast<int>(std::floor(state.previewSourceImg->y()));
+    const QRect patchRect =
+        QRect(cx - pad, cy - pad, pad * 2 + 2, pad * 2 + 2)
+            .intersected(QRect(0, 0, displayWidth(), displayHeight()));
+    if (!patchRect.isEmpty()) {
+      const auto srcReader = makeEffectiveSourceRegionReader();
+      if (srcReader) {
+        QImage patch = srcReader(patchRect);
+        const DisplayColorLut& lut = systemDisplayColorLut();
+        if (lut.isValid() && !patch.isNull()) {
+          lut.applyToPremulImage(patch);
+        }
+        state.cloneSourceImage = std::move(patch);
+        state.cloneSourceOriginImg = patchRect.topLeft();
+      }
+    }
+  }
 
   state.selectionMask = selectionMask_;
   state.selectionDragOffsetImg = selectionDragOffsetImg_;
@@ -672,6 +700,26 @@ QImage PaintingCanvas::buildCurrentTargetBaseImage() const {
   if (w <= 0 || h <= 0) {
     return {};
   }
+  constexpr std::int64_t kMaxInMemoryEditPixels = 64LL * 1024 * 1024;
+  if (surface_ && surface_->isTiled()) {
+    if (static_cast<std::int64_t>(w) * h > kMaxInMemoryEditPixels) {
+      return {};
+    }
+    QImage base = surface_->readRegion(QRect(0, 0, surface_->displayWidth(), surface_->displayHeight()));
+    if (layerOffset_.isNull() && base.width() == w && base.height() == h &&
+        committedFloatingImage_.isNull()) {
+      return base;
+    }
+    QImage aligned(w, h, QImage::Format_ARGB32_Premultiplied);
+    aligned.fill(Qt::transparent);
+    QPainter p(&aligned);
+    p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+    p.drawImage(layerOffset_, base);
+    if (!committedFloatingImage_.isNull() && !committedFloatingRectImg_.isEmpty()) {
+      p.drawImage(committedFloatingRectImg_.topLeft(), committedFloatingImage_);
+    }
+    return aligned;
+  }
   if (surface_ && surface_->isValid() && layerOffset_.isNull() &&
       surface_->displayWidth() == w && surface_->displayHeight() == h &&
       committedFloatingImage_.isNull()) {
@@ -688,6 +736,76 @@ QImage PaintingCanvas::buildCurrentTargetBaseImage() const {
     p.drawImage(committedFloatingRectImg_.topLeft(), committedFloatingImage_);
   }
   return aligned;
+}
+
+PixelRegionReader PaintingCanvas::makeTargetRegionReader() const {
+  const auto surface = surface_;
+  const QPoint offset = layerOffset_;
+  const QImage floatingImg = committedFloatingImage_;
+  const QRect floatingRect = committedFloatingRectImg_;
+  return [surface, offset, floatingImg, floatingRect](const QRect& canvasRect) -> QImage {
+    if (canvasRect.isEmpty()) {
+      return {};
+    }
+    if (surface && surface->isValid() && floatingImg.isNull()) {
+      const QRect layerRect(
+          offset.x(), offset.y(), surface->displayWidth(), surface->displayHeight());
+      if (layerRect.contains(canvasRect)) {
+        return surface->readRegion(canvasRect.translated(-offset));
+      }
+    }
+    QImage out(canvasRect.size(), QImage::Format_ARGB32_Premultiplied);
+    out.fill(Qt::transparent);
+    QPainter p(&out);
+    p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+    if (surface && surface->isValid()) {
+      const QRect layerRect(
+          offset.x(), offset.y(), surface->displayWidth(), surface->displayHeight());
+      const QRect overlap = canvasRect.intersected(layerRect);
+      if (!overlap.isEmpty()) {
+        const QImage slice = surface->readRegion(overlap.translated(-offset));
+        if (!slice.isNull()) {
+          p.drawImage(overlap.topLeft() - canvasRect.topLeft(), slice);
+        }
+      }
+    }
+    if (!floatingImg.isNull() && !floatingRect.isEmpty()) {
+      const QRect overlap = canvasRect.intersected(floatingRect);
+      if (!overlap.isEmpty()) {
+        p.drawImage(
+            overlap.topLeft() - canvasRect.topLeft(),
+            floatingImg,
+            overlap.translated(-floatingRect.topLeft()));
+      }
+    }
+    return out;
+  };
+}
+
+PixelRegionReader PaintingCanvas::makeEffectiveSourceRegionReader() const {
+  if (cloneSourceReader_) {
+    return cloneSourceReader_;
+  }
+  if (!cloneSourceImage_.isNull()) {
+    const QImage src = cloneSourceImage_;
+    return [src](const QRect& canvasRect) -> QImage {
+      if (canvasRect.isEmpty()) {
+        return {};
+      }
+      const QRect overlap = canvasRect.intersected(src.rect());
+      if (overlap == canvasRect) {
+        return src.copy(overlap);
+      }
+      QImage out(canvasRect.size(), QImage::Format_ARGB32_Premultiplied);
+      out.fill(Qt::transparent);
+      if (!overlap.isEmpty()) {
+        QPainter p(&out);
+        p.drawImage(overlap.topLeft() - canvasRect.topLeft(), src, overlap);
+      }
+      return out;
+    };
+  }
+  return makeTargetRegionReader();
 }
 
 void PaintingCanvas::syncRenderView(bool interactiveMotion) {
@@ -980,6 +1098,10 @@ void PaintingCanvas::ensureViewportCache(
     const double srcH = visibleArt.height() / artboard.height * mip.height();
 
     viewportCache_ = resampleLanczos2(mip, QRectF(srcX, srcY, srcW, srcH), physW, physH);
+    const DisplayColorLut& displayLut = systemDisplayColorLut();
+    if (displayLut.isValid()) {
+      displayLut.applyToPremulImage(viewportCache_);
+    }
   } else {
     viewportCache_ = QImage(physW, physH, QImage::Format_ARGB32_Premultiplied);
     viewportCache_.fill(Qt::transparent);
@@ -1094,11 +1216,43 @@ void PaintingCanvas::finishActiveStrokeAndCommit() {
   if (!cloneEngine_.isStrokeActive()) {
     return;
   }
-  const CloneStrokePatch patch = cloneEngine_.endStrokePatch();
+  const bool isTiled = (surface_ && surface_->isTiled());
+  const QRect bounds = cloneEngine_.strokeDirtyBounds();
+  CloneStrokePatch patch;
+  if (static_cast<std::int64_t>(bounds.width()) * bounds.height() > 1024LL * 1024) {
+    TaskProgressConfig cfg;
+    cfg.title = QStringLiteral("仿制图章");
+    cfg.item = QStringLiteral("正在合成笔触修改区域");
+    cfg.initialStage = QStringLiteral("正在提取修改像素...");
+    cfg.initialFraction = -1.0;
+    cfg.showDelayMs = 120;
+    runTaskWithProgress(this, cfg, [&](const TaskProgressCallback&) {
+      patch = cloneEngine_.endStrokePatch();
+    });
+  } else {
+    patch = cloneEngine_.endStrokePatch();
+  }
+
+  // Keep the live stroke overlay visible WHILE commitLayerPatch runs on the worker thread
+  // so nested progress-loop repaints never flash back to the pre-stroke surface!
   if (patch.isValid()) {
-    committingStrokePatch_ = true;
+    if (isTiled) {
+      if (gpuSurface_) {
+        gpuSurface_->setLiveStrokeOverlay(patch.dirtyRect, patch.patchedRegion);
+      } else {
+        cpuPendingCommitRect_ = patch.dirtyRect;
+        cpuPendingCommitImage_ = patch.patchedRegion;
+      }
+    }
+    committingStrokePatch_ = !isTiled;
     emit cloneStrokePatchCommitted(patch);
     committingStrokePatch_ = false;
+  }
+
+  cpuPendingCommitRect_ = QRect();
+  cpuPendingCommitImage_ = {};
+  if (gpuSurface_) {
+    gpuSurface_->clearLiveStrokeOverlay();
   }
   syncRenderView(false);
 }
@@ -1360,6 +1514,10 @@ void PaintingCanvas::setCloneSources(QImage sampleSource, QImage underlayImage) 
     gpuSurface_->setUnderlayImage(underlayImage_);
   }
   syncRenderView(false);
+}
+
+void PaintingCanvas::setCloneSourceReader(PixelRegionReader reader) {
+  cloneSourceReader_ = std::move(reader);
 }
 
 void PaintingCanvas::clearCloneSample() {
@@ -1956,7 +2114,123 @@ void PaintingCanvas::paintEvent(QPaintEvent* /*event*/) {
           (std::abs(totalLayerOff.x()) > 1e-4 || std::abs(totalLayerOff.y()) > 1e-4 ||
            surface_->displayWidth() != imageW || surface_->displayHeight() != imageH);
 
-      if (nonStandardLayerRect && !cloneEngine_.isStrokeActive()) {
+      const DisplayColorLut& displayLut = systemDisplayColorLut();
+      auto applyLutCopy = [&](const QImage& img) -> QImage {
+        if (!displayLut.isValid() || img.isNull()) {
+          return img;
+        }
+        QImage copy = img.copy();
+        displayLut.applyToPremulImage(copy);
+        return copy;
+      };
+
+      if (surface_ && surface_->isValid() && surface_->isTiled()) {
+        // Out-of-Core BigTIFF CPU fallback: draw resident overview base + stream 1:1 tiles for visible viewport!
+        auto pyramid = surface_->tiledPyramid();
+        const double sx = artboard.width / imageW;
+        const double sy = artboard.height / imageH;
+        const double layerVpX = artboard.x + totalLayerOff.x() * sx;
+        const double layerVpY = artboard.y + totalLayerOff.y() * sy;
+        const QRectF layerVp(
+            layerVpX, layerVpY, surface_->displayWidth() * sx, surface_->displayHeight() * sy);
+
+        const QImage& ovMip =
+            surface_->selectMipLevel(layerVp.width() * dpr, layerVp.height() * dpr);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        painter.drawImage(layerVp, applyLutCopy(ovMip));
+
+        if (pyramid) {
+          const int ovLevel = pyramid->overviewLevel();
+          const double effZoomPhys = std::max(1e-4, camera_.scale * dpr);
+          const int desiredLevel =
+              std::clamp(static_cast<int>(std::floor(-std::log2(effZoomPhys))), 0, ovLevel);
+          if (desiredLevel < ovLevel) {
+            const double lw = static_cast<double>(surface_->displayWidth());
+            const double lh = static_cast<double>(surface_->displayHeight());
+            const double visX0 = std::clamp((visibleArt.left() - layerVpX) / sx, 0.0, lw);
+            const double visX1 = std::clamp((visibleArt.right() - layerVpX) / sx, 0.0, lw);
+            const double visY0 = std::clamp((visibleArt.top() - layerVpY) / sy, 0.0, lh);
+            const double visY1 = std::clamp((visibleArt.bottom() - layerVpY) / sy, 0.0, lh);
+            if (visX1 > visX0 && visY1 > visY0) {
+              const int scaleFactor = 1 << desiredLevel;
+              const int maxCols = pyramid->tileCols(desiredLevel);
+              const int maxRows = pyramid->tileRows(desiredLevel);
+              const int tx0 = std::clamp(
+                  static_cast<int>(std::floor(visX0 / (scaleFactor * kPyramidTileSize))),
+                  0,
+                  maxCols - 1);
+              const int tx1 = std::clamp(
+                  static_cast<int>(std::floor((visX1 - 0.001) / (scaleFactor * kPyramidTileSize))),
+                  0,
+                  maxCols - 1);
+              const int ty0 = std::clamp(
+                  static_cast<int>(std::floor(visY0 / (scaleFactor * kPyramidTileSize))),
+                  0,
+                  maxRows - 1);
+              const int ty1 = std::clamp(
+                  static_cast<int>(std::floor((visY1 - 0.001) / (scaleFactor * kPyramidTileSize))),
+                  0,
+                  maxRows - 1);
+
+              const QRect tileRange(tx0, ty0, tx1 - tx0 + 1, ty1 - ty0 + 1);
+              if (desiredLevel != cpuLastStreamLevel_ || tileRange != cpuLastStreamTileRange_) {
+                cpuLastStreamLevel_ = desiredLevel;
+                cpuLastStreamTileRange_ = tileRange;
+                ++cpuStreamGen_;
+                pyramid->setActiveRequestGeneration(cpuStreamGen_);
+              }
+
+              painter.setRenderHint(
+                  QPainter::SmoothPixmapTransform, !(desiredLevel == 0 && usePixelated));
+              QPointer<PaintingCanvas> safeThis(this);
+              for (int ty = ty0; ty <= ty1; ++ty) {
+                for (int tx = tx0; tx <= tx1; ++tx) {
+                  const TileKey tKey{desiredLevel, tx, ty};
+                  const QImage tileImg = surface_->getTileCached(tKey);
+                  if (!tileImg.isNull()) {
+                    const QRect r0 = pyramid->tileRectInLevel0(desiredLevel, tx, ty);
+                    const QRectF tileVp(
+                        layerVpX + r0.x() * sx,
+                        layerVpY + r0.y() * sy,
+                        r0.width() * sx,
+                        r0.height() * sy);
+                    painter.drawImage(tileVp, applyLutCopy(tileImg));
+                  } else {
+                    pyramid->requestTileAsync(
+                        tKey, cpuStreamGen_, [safeThis](const TileKey&) {
+                          if (safeThis) {
+                            QMetaObject::invokeMethod(
+                                safeThis.data(), "update", Qt::QueuedConnection);
+                          }
+                        });
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Overlay active Clone Stamp stroke pixels (or in-flight commit patch) directly in Level-0
+        // coordinates on tiled CPU fallback so mouse release never flickers!
+        QRect liveRect;
+        QImage liveImg;
+        if (cloneEngine_.isStrokeActive() && !cloneEngine_.strokeDirtyBounds().isEmpty()) {
+          liveRect = cloneEngine_.strokeDirtyBounds();
+          liveImg = cloneEngine_.extractRegion(liveRect);
+        } else if (!cpuPendingCommitRect_.isEmpty() && !cpuPendingCommitImage_.isNull()) {
+          liveRect = cpuPendingCommitRect_;
+          liveImg = cpuPendingCommitImage_;
+        }
+        if (!liveRect.isEmpty() && !liveImg.isNull()) {
+          const QRectF liveVp(
+              artboard.x + liveRect.x() * sx,
+              artboard.y + liveRect.y() * sy,
+              liveRect.width() * sx,
+              liveRect.height() * sy);
+          painter.setRenderHint(QPainter::SmoothPixmapTransform, !usePixelated);
+          painter.drawImage(liveVp, applyLutCopy(liveImg));
+        }
+      } else if (nonStandardLayerRect && !cloneEngine_.isStrokeActive()) {
         const double sx = artboard.width / imageW;
         const double sy = artboard.height / imageH;
         const QRectF layerVp(
@@ -1967,7 +2241,7 @@ void PaintingCanvas::paintEvent(QPaintEvent* /*event*/) {
         const QImage& img = usePixelated
                                 ? surface_->fullImage()
                                 : surface_->selectMipLevel(layerVp.width() * dpr, layerVp.height() * dpr);
-        painter.drawImage(layerVp, img);
+        painter.drawImage(layerVp, applyLutCopy(img));
       } else if (usePixelated) {
         if (cloneEngine_.isStrokeActive()) {
           const double srcX = (visibleArt.left() - artboard.x) / artboard.width * imageW;
@@ -1981,16 +2255,17 @@ void PaintingCanvas::paintEvent(QPaintEvent* /*event*/) {
           const int ry1 = std::min(imageH - 1, static_cast<int>(std::ceil(srcY + srcH)) + 1);
           if (rx1 >= rx0 && ry1 >= ry0) {
             const QRect extractRect(rx0, ry0, rx1 - rx0 + 1, ry1 - ry0 + 1);
-            const QImage slice = cloneEngine_.extractRegion(extractRect);
+            const QImage slice = applyLutCopy(cloneEngine_.extractRegion(extractRect));
             painter.drawImage(
                 visibleArt, slice, QRectF(srcX - rx0, srcY - ry0, srcW, srcH));
           }
         } else if (surface_ && surface_->isValid()) {
-          drawLayerSlice(surface_->fullImage());
+          drawLayerSlice(applyLutCopy(surface_->fullImage()));
         }
       } else if (cpuInteractivePreview_ && !cloneEngine_.isStrokeActive()) {
         if (surface_ && surface_->isValid()) {
-          drawLayerSlice(surface_->selectMipLevel(artboard.width * dpr, artboard.height * dpr));
+          drawLayerSlice(
+              applyLutCopy(surface_->selectMipLevel(artboard.width * dpr, artboard.height * dpr)));
         }
       } else if ((surface_ && surface_->isValid()) || cloneEngine_.isStrokeActive()) {
         ensureViewportCache(artboard, visibleArt, dpr);
@@ -2244,52 +2519,80 @@ void PaintingCanvas::mousePressEvent(QMouseEvent* event) {
       moveFloatingRectImg_ = committedFloatingRectImg_;
       moveFloatingImage_ = committedFloatingImage_;
     } else if (hasSel && hasImg) {
-      const QImage& srcImg = surface_->fullImage();
-      const QRect layerRect(layerOffset_.x(), layerOffset_.y(), srcImg.width(), srcImg.height());
+      const QRect layerRect(
+          layerOffset_.x(), layerOffset_.y(), surface_->displayWidth(), surface_->displayHeight());
       const QRect selRect = selectionMask_->bounds().intersected(layerRect);
-      if (!selRect.isEmpty()) {
-        QImage floating(selRect.size(), QImage::Format_ARGB32_Premultiplied);
-        QImage cutPatch;
-        if (!moveDuplicateDrag_) {
-          cutPatch = QImage(selRect.size(), QImage::Format_ARGB32_Premultiplied);
-        }
-        for (int row = 0; row < selRect.height(); ++row) {
-          const int cy = selRect.top() + row;
-          const auto* sRow =
-              reinterpret_cast<const QRgb*>(srcImg.constScanLine(cy - layerOffset_.y())) +
-              (selRect.left() - layerOffset_.x());
-          auto* fRow = reinterpret_cast<QRgb*>(floating.scanLine(row));
-          QRgb* cRow = !moveDuplicateDrag_ ? reinterpret_cast<QRgb*>(cutPatch.scanLine(row)) : nullptr;
-          for (int col = 0; col < selRect.width(); ++col) {
-            const std::uint8_t m = selectionMask_->alphaAt(selRect.left() + col, cy);
-            const QRgb px = sRow[col];
-            if (m == 0) {
-              fRow[col] = 0;
-              if (cRow) cRow[col] = px;
-            } else if (m == 255) {
-              fRow[col] = px;
-              if (cRow) cRow[col] = 0;
-            } else {
-              fRow[col] = qRgba(
-                  (qRed(px) * m + 127) / 255,
-                  (qGreen(px) * m + 127) / 255,
-                  (qBlue(px) * m + 127) / 255,
-                  (qAlpha(px) * m + 127) / 255);
-              if (cRow) {
-                const int keep = 255 - m;
-                cRow[col] = qRgba(
-                    (qRed(px) * keep + 127) / 255,
-                    (qGreen(px) * keep + 127) / 255,
-                    (qBlue(px) * keep + 127) / 255,
-                    (qAlpha(px) * keep + 127) / 255);
+      constexpr std::int64_t kMaxMoveLiftPixels = 64LL * 1024 * 1024;
+      if (!selRect.isEmpty() &&
+          static_cast<std::int64_t>(selRect.width()) * selRect.height() <= kMaxMoveLiftPixels) {
+        const auto liftPixels = [&](const TaskProgressCallback& report,
+                                    QImage& outFloating,
+                                    QImage& outCutPatch) {
+          if (report) {
+            report(QStringLiteral("正在读取选区图像区域..."), 0.25);
+          }
+          const QImage srcRegion = surface_->readRegion(selRect.translated(-layerOffset_));
+          if (report) {
+            report(QStringLiteral("正在提取选区像素..."), 0.60);
+          }
+          outFloating = QImage(selRect.size(), QImage::Format_ARGB32_Premultiplied);
+          if (!moveDuplicateDrag_) {
+            outCutPatch = QImage(selRect.size(), QImage::Format_ARGB32_Premultiplied);
+          }
+          for (int row = 0; row < selRect.height(); ++row) {
+            const int cy = selRect.top() + row;
+            const auto* sRow = reinterpret_cast<const QRgb*>(srcRegion.constScanLine(row));
+            auto* fRow = reinterpret_cast<QRgb*>(outFloating.scanLine(row));
+            QRgb* cRow =
+                !moveDuplicateDrag_ ? reinterpret_cast<QRgb*>(outCutPatch.scanLine(row)) : nullptr;
+            for (int col = 0; col < selRect.width(); ++col) {
+              const std::uint8_t m = selectionMask_->alphaAt(selRect.left() + col, cy);
+              const QRgb px = sRow[col];
+              if (m == 0) {
+                fRow[col] = 0;
+                if (cRow) cRow[col] = px;
+              } else if (m == 255) {
+                fRow[col] = px;
+                if (cRow) cRow[col] = 0;
+              } else {
+                fRow[col] = qRgba(
+                    (qRed(px) * m + 127) / 255,
+                    (qGreen(px) * m + 127) / 255,
+                    (qBlue(px) * m + 127) / 255,
+                    (qAlpha(px) * m + 127) / 255);
+                if (cRow) {
+                  const int keep = 255 - m;
+                  cRow[col] = qRgba(
+                      (qRed(px) * keep + 127) / 255,
+                      (qGreen(px) * keep + 127) / 255,
+                      (qBlue(px) * keep + 127) / 255,
+                      (qAlpha(px) * keep + 127) / 255);
+                }
               }
             }
           }
+        };
+
+        QImage floating;
+        QImage cutPatch;
+        if (surface_->isTiled() ||
+            static_cast<std::int64_t>(selRect.width()) * selRect.height() > 512LL * 512) {
+          TaskProgressConfig cfg;
+          cfg.title = QStringLiteral("移动工具");
+          cfg.item = QStringLiteral("正在准备选区像素");
+          cfg.initialStage = QStringLiteral("正在读取选区图像区域...");
+          cfg.initialFraction = 0.20;
+          cfg.showDelayMs = 120;
+          runTaskWithProgress(this, cfg, [&](const TaskProgressCallback& report) {
+            liftPixels(report, floating, cutPatch);
+          });
+        } else {
+          liftPixels({}, floating, cutPatch);
         }
         moveFloatingRectImg_ = selRect;
         moveFloatingImage_ = std::move(floating);
         if (!moveDuplicateDrag_) {
-          if (gpuSurface_) {
+          if (gpuSurface_ && !surface_->isTiled()) {
             gpuSurface_->uploadDirtyRect(selRect.translated(-layerOffset_), cutPatch);
             moveUsedGpuCutPatch_ = true;
           } else {
@@ -2301,7 +2604,7 @@ void PaintingCanvas::mousePressEvent(QMouseEvent* event) {
     } else if (!hasSel && hasImg && moveDuplicateDrag_) {
       moveFloatingRectImg_ =
           QRect(layerOffset_.x(), layerOffset_.y(), surface_->displayWidth(), surface_->displayHeight());
-      moveFloatingImage_ = surface_->fullImage();
+      moveFloatingImage_ = surface_->isTiled() ? surface_->overviewImage() : surface_->fullImage();
     }
 
     updateCursorShape();
@@ -2341,27 +2644,52 @@ void PaintingCanvas::mousePressEvent(QMouseEvent* event) {
       return;
     }
 
-    const QImage targetBase = buildCurrentTargetBaseImage();
-    const QImage& sourceImg = !cloneSourceImage_.isNull() ? cloneSourceImage_ : targetBase;
-    if (!targetBase.isNull() && !sourceImg.isNull()) {
+    constexpr std::int64_t kMaxInMemoryStrokePixels = 64LL * 1024 * 1024;
+    const bool useTiledStroke =
+        (surface_ && surface_->isTiled()) ||
+        (static_cast<std::int64_t>(displayWidth()) * displayHeight() > kMaxInMemoryStrokePixels);
+    if (useTiledStroke) {
       emit cloneNoticeChanged({});
-      const QImage selMaskImg =
-          (selectionMask_ && !selectionMask_->isEmpty())
-              ? selectionMask_->toCanvasAlignedImage(displayWidth(), displayHeight())
-              : QImage{};
-      const QRect dirty = cloneEngine_.beginStroke(targetBase, sourceImg, imgPt, selMaskImg);
-      const bool canLivePatchGpu =
-          layerOffset_.isNull() && committedFloatingImage_.isNull() && surface_ &&
-          surface_->displayWidth() == displayWidth() &&
-          surface_->displayHeight() == displayHeight();
+      const QRect dirty = cloneEngine_.beginStrokeTiled(
+          displayWidth(),
+          displayHeight(),
+          makeTargetRegionReader(),
+          makeEffectiveSourceRegionReader(),
+          imgPt,
+          selectionMask_);
       if (gpuSurface_) {
-        if (!dirty.isEmpty() && canLivePatchGpu) {
-          gpuSurface_->uploadDirtyRect(dirty, cloneEngine_.extractRegion(dirty));
+        if (!dirty.isEmpty()) {
+          const QRect bounds = cloneEngine_.strokeDirtyBounds();
+          gpuSurface_->setLiveStrokeOverlay(bounds, cloneEngine_.extractRegion(bounds));
         }
         syncRenderView(false);
       } else {
-        updateViewportCacheForDirtyImageRect(dirty);
         update();
+      }
+    } else {
+      const QImage targetBase = buildCurrentTargetBaseImage();
+      const QImage& sourceImg = !cloneSourceImage_.isNull() ? cloneSourceImage_ : targetBase;
+      if (!targetBase.isNull() && !sourceImg.isNull()) {
+        emit cloneNoticeChanged({});
+        const QImage selMaskImg =
+            (selectionMask_ && !selectionMask_->isEmpty())
+                ? selectionMask_->toCanvasAlignedImage(displayWidth(), displayHeight())
+                : QImage{};
+        const QRect dirty = cloneEngine_.beginStroke(targetBase, sourceImg, imgPt, selMaskImg);
+        const bool canLivePatchGpu =
+            layerOffset_.isNull() && committedFloatingImage_.isNull() && surface_ &&
+            !surface_->isTiled() &&
+            surface_->displayWidth() == displayWidth() &&
+            surface_->displayHeight() == displayHeight();
+        if (gpuSurface_) {
+          if (!dirty.isEmpty() && canLivePatchGpu) {
+            gpuSurface_->uploadDirtyRect(dirty, cloneEngine_.extractRegion(dirty));
+          }
+          syncRenderView(false);
+        } else {
+          updateViewportCacheForDirtyImageRect(dirty);
+          update();
+        }
       }
     }
     event->accept();
@@ -2401,15 +2729,30 @@ void PaintingCanvas::mousePressEvent(QMouseEvent* event) {
     setFocus(Qt::MouseFocusReason);
     const ArtboardRect artboard = currentArtboardRect();
     const QPointF imgPt = viewportToImage(event->position(), artboard);
-    const QImage targetBase = buildCurrentTargetBaseImage();
-    const QImage& sourceImg = !cloneSourceImage_.isNull() ? cloneSourceImage_ : targetBase;
-    if (!targetBase.isNull() && !sourceImg.isNull()) {
-      const QImage selMaskImg =
-          (selectionMask_ && !selectionMask_->isEmpty())
-              ? selectionMask_->toCanvasAlignedImage(displayWidth(), displayHeight())
-              : QImage{};
-      spotEngine_.beginStroke(targetBase, sourceImg, imgPt, selMaskImg);
+    constexpr std::int64_t kMaxInMemoryStrokePixels = 64LL * 1024 * 1024;
+    const bool useTiledStroke =
+        (surface_ && surface_->isTiled()) ||
+        (static_cast<std::int64_t>(displayWidth()) * displayHeight() > kMaxInMemoryStrokePixels);
+    if (useTiledStroke) {
+      spotEngine_.beginStrokeTiled(
+          displayWidth(),
+          displayHeight(),
+          makeTargetRegionReader(),
+          makeEffectiveSourceRegionReader(),
+          imgPt,
+          selectionMask_);
       syncCursorOverlayOnly();
+    } else {
+      const QImage targetBase = buildCurrentTargetBaseImage();
+      const QImage& sourceImg = !cloneSourceImage_.isNull() ? cloneSourceImage_ : targetBase;
+      if (!targetBase.isNull() && !sourceImg.isNull()) {
+        const QImage selMaskImg =
+            (selectionMask_ && !selectionMask_->isEmpty())
+                ? selectionMask_->toCanvasAlignedImage(displayWidth(), displayHeight())
+                : QImage{};
+        spotEngine_.beginStroke(targetBase, sourceImg, imgPt, selMaskImg);
+        syncCursorOverlayOnly();
+      }
     }
     event->accept();
     return;
@@ -2555,17 +2898,25 @@ void PaintingCanvas::mouseMoveEvent(QMouseEvent* event) {
       const ArtboardRect artboard = currentArtboardRect();
       const QPointF imgPt = viewportToImage(event->position(), artboard);
       const QRect dirty = cloneEngine_.continueStroke(imgPt);
+      const bool isTiled = (surface_ && surface_->isTiled());
       const bool canLivePatchGpu =
-          layerOffset_.isNull() && committedFloatingImage_.isNull() && surface_ &&
+          layerOffset_.isNull() && committedFloatingImage_.isNull() && surface_ && !isTiled &&
           surface_->displayWidth() == displayWidth() &&
           surface_->displayHeight() == displayHeight();
       if (gpuSurface_) {
-        if (!dirty.isEmpty() && canLivePatchGpu) {
-          gpuSurface_->uploadDirtyRect(dirty, cloneEngine_.extractRegion(dirty));
+        if (!dirty.isEmpty()) {
+          if (isTiled) {
+            const QRect bounds = cloneEngine_.strokeDirtyBounds();
+            gpuSurface_->setLiveStrokeOverlay(bounds, cloneEngine_.extractRegion(bounds));
+          } else if (canLivePatchGpu) {
+            gpuSurface_->uploadDirtyRect(dirty, cloneEngine_.extractRegion(dirty));
+          }
         }
         syncCursorOverlayOnly();
       } else {
-        updateViewportCacheForDirtyImageRect(dirty);
+        if (!isTiled) {
+          updateViewportCacheForDirtyImageRect(dirty);
+        }
         update();
       }
     } else {
@@ -2646,15 +2997,38 @@ void PaintingCanvas::mouseReleaseEvent(QMouseEvent* event) {
   }
 
   if (spotHealingActive_ && spotEngine_.isStrokeActive() && event->button() == Qt::LeftButton) {
-    const CloneStrokePatch patch = spotEngine_.endStrokeAndHeal();
+    const bool isTiled = (surface_ && surface_->isTiled());
+    CloneStrokePatch patch;
+    TaskProgressConfig cfg;
+    cfg.title = QStringLiteral("污点修复画笔");
+    cfg.item = QStringLiteral("正在修复所涂抹的污点区域");
+    cfg.initialStage = QStringLiteral("正在准备修复区域...");
+    cfg.initialFraction = 0.05;
+    cfg.showDelayMs = 120;
+    runTaskWithProgress(this, cfg, [&](const TaskProgressCallback& report) {
+      patch = spotEngine_.endStrokeAndHeal(report);
+    });
     if (patch.isValid()) {
-      if (gpuSurface_) {
+      if (gpuSurface_ && !isTiled) {
         gpuSurface_->uploadDirtyRect(patch.dirtyRect, patch.patchedRegion);
         committingStrokePatch_ = true;
         emit cloneStrokePatchCommitted(patch);
         committingStrokePatch_ = false;
       } else {
+        if (isTiled) {
+          if (gpuSurface_) {
+            gpuSurface_->setLiveStrokeOverlay(patch.dirtyRect, patch.patchedRegion);
+          } else {
+            cpuPendingCommitRect_ = patch.dirtyRect;
+            cpuPendingCommitImage_ = patch.patchedRegion;
+          }
+        }
         emit cloneStrokePatchCommitted(patch);
+        cpuPendingCommitRect_ = QRect();
+        cpuPendingCommitImage_ = {};
+        if (gpuSurface_) {
+          gpuSurface_->clearLiveStrokeOverlay();
+        }
       }
     }
     syncRenderView(false);

@@ -7,6 +7,8 @@
 #include <cstring>
 #include <numbers>
 
+#include "core/imaging/SelectionMask.h"
+
 namespace xuandu {
 
 namespace {
@@ -172,25 +174,72 @@ CloneStampEngine::StrokeTile& CloneStampEngine::getOrCreateTile(int tx, int ty) 
   StrokeTile tile;
   tile.originX = tx * kCloneTileSize;
   tile.originY = ty * kCloneTileSize;
-  tile.width = std::min(kCloneTileSize, baseImage_.width() - tile.originX);
-  tile.height = std::min(kCloneTileSize, baseImage_.height() - tile.originY);
+  tile.width = std::min(kCloneTileSize, canvasWidth_ - tile.originX);
+  tile.height = std::min(kCloneTileSize, canvasHeight_ - tile.originY);
 
   const std::size_t count = static_cast<std::size_t>(tile.width) * tile.height;
-  tile.pixels.resize(count);
+  tile.origPixels.assign(count, 0u);
+  tile.pixels.assign(count, 0u);
   tile.coverage.assign(count, 0);
 
-  // Initialize tile pixels directly from baseImage_ (only 256 KB max!)
-  for (int row = 0; row < tile.height; ++row) {
-    const auto* srcRow =
-        reinterpret_cast<const std::uint32_t*>(baseImage_.constScanLine(tile.originY + row)) +
-        tile.originX;
-    std::memcpy(
-        &tile.pixels[static_cast<std::size_t>(row) * tile.width],
-        srcRow,
-        static_cast<std::size_t>(tile.width) * sizeof(std::uint32_t));
+  if (!baseImage_.isNull()) {
+    for (int row = 0; row < tile.height; ++row) {
+      const auto* srcRow =
+          reinterpret_cast<const std::uint32_t*>(baseImage_.constScanLine(tile.originY + row)) +
+          tile.originX;
+      std::memcpy(
+          &tile.origPixels[static_cast<std::size_t>(row) * tile.width],
+          srcRow,
+          static_cast<std::size_t>(tile.width) * sizeof(std::uint32_t));
+    }
+  } else if (targetReader_) {
+    const QImage fetched =
+        ensurePremultipliedArgb32(targetReader_(QRect(tile.originX, tile.originY, tile.width, tile.height)));
+    if (!fetched.isNull() && fetched.width() == tile.width && fetched.height() == tile.height) {
+      for (int row = 0; row < tile.height; ++row) {
+        const auto* srcRow = reinterpret_cast<const std::uint32_t*>(fetched.constScanLine(row));
+        std::memcpy(
+            &tile.origPixels[static_cast<std::size_t>(row) * tile.width],
+            srcRow,
+            static_cast<std::size_t>(tile.width) * sizeof(std::uint32_t));
+      }
+    }
   }
+  tile.pixels = tile.origPixels;
 
   auto [insertedIt, _] = tiles_.emplace(key, std::move(tile));
+  return insertedIt->second;
+}
+
+const CloneStampEngine::SourceTile& CloneStampEngine::getOrCreateSourceTile(int tx, int ty) const {
+  const std::uint64_t key = makeTileKey(tx, ty);
+  if (auto it = sourceTiles_.find(key); it != sourceTiles_.end()) {
+    return it->second;
+  }
+
+  SourceTile tile;
+  tile.originX = tx * kCloneTileSize;
+  tile.originY = ty * kCloneTileSize;
+  tile.width = std::min(kCloneTileSize, canvasWidth_ - tile.originX);
+  tile.height = std::min(kCloneTileSize, canvasHeight_ - tile.originY);
+  const std::size_t count = static_cast<std::size_t>(tile.width) * tile.height;
+  tile.pixels.assign(count, 0u);
+
+  if (sourceReader_ && tile.width > 0 && tile.height > 0) {
+    const QImage fetched =
+        ensurePremultipliedArgb32(sourceReader_(QRect(tile.originX, tile.originY, tile.width, tile.height)));
+    if (!fetched.isNull() && fetched.width() == tile.width && fetched.height() == tile.height) {
+      for (int row = 0; row < tile.height; ++row) {
+        const auto* srcRow = reinterpret_cast<const std::uint32_t*>(fetched.constScanLine(row));
+        std::memcpy(
+            &tile.pixels[static_cast<std::size_t>(row) * tile.width],
+            srcRow,
+            static_cast<std::size_t>(tile.width) * sizeof(std::uint32_t));
+      }
+    }
+  }
+
+  auto [insertedIt, _] = sourceTiles_.emplace(key, std::move(tile));
   return insertedIt->second;
 }
 
@@ -208,6 +257,11 @@ QRect CloneStampEngine::beginStroke(
   // O(1) implicit sharing — ZERO full-image allocation or copy!
   baseImage_ = ensurePremultipliedArgb32(targetBase);
   sourceImage_ = ensurePremultipliedArgb32(sourceImage);
+  canvasWidth_ = baseImage_.width();
+  canvasHeight_ = baseImage_.height();
+  targetReader_ = {};
+  sourceReader_ = {};
+  selectionMaskObj_.reset();
   if (!selectionMask.isNull() && selectionMask.size() == baseImage_.size()) {
     selectionMask_ = (selectionMask.format() == QImage::Format_Grayscale8)
                          ? selectionMask
@@ -216,6 +270,49 @@ QRect CloneStampEngine::beginStroke(
     selectionMask_ = {};
   }
   tiles_.clear();
+  sourceTiles_.clear();
+  strokeDirtyBounds_ = QRect();
+
+  if (options_.aligned && lockedOffset_.has_value()) {
+    strokeOffset_ = *lockedOffset_;
+  } else {
+    strokeOffset_ = *samplePoint_ - startDestPoint;
+    if (options_.aligned) {
+      lockedOffset_ = strokeOffset_;
+    }
+  }
+
+  strokeActive_ = true;
+  lastDabPos_ = startDestPoint;
+  spacingCarry_ = 0.0;
+
+  return stampDab(startDestPoint);
+}
+
+QRect CloneStampEngine::beginStrokeTiled(
+    int canvasWidth,
+    int canvasHeight,
+    PixelRegionReader targetReader,
+    PixelRegionReader sourceReader,
+    const QPointF& startDestPoint,
+    std::shared_ptr<const SelectionMask> selectionMask) {
+  if (!samplePoint_.has_value() || canvasWidth <= 0 || canvasHeight <= 0 || !targetReader ||
+      !sourceReader) {
+    return {};
+  }
+
+  ensureDabKernel();
+
+  baseImage_ = {};
+  sourceImage_ = {};
+  selectionMask_ = {};
+  canvasWidth_ = canvasWidth;
+  canvasHeight_ = canvasHeight;
+  targetReader_ = std::move(targetReader);
+  sourceReader_ = std::move(sourceReader);
+  selectionMaskObj_ = std::move(selectionMask);
+  tiles_.clear();
+  sourceTiles_.clear();
   strokeDirtyBounds_ = QRect();
 
   if (options_.aligned && lockedOffset_.has_value()) {
@@ -267,15 +364,16 @@ QRect CloneStampEngine::continueStroke(const QPointF& nextDestPoint) {
 }
 
 QImage CloneStampEngine::extractRegion(const QRect& region) const {
-  if (baseImage_.isNull()) {
+  if (canvasWidth_ <= 0 || canvasHeight_ <= 0 || (baseImage_.isNull() && !targetReader_)) {
     return {};
   }
-  const QRect clipped = region.intersected(baseImage_.rect());
+  const QRect clipped = region.intersected(QRect(0, 0, canvasWidth_, canvasHeight_));
   if (clipped.isEmpty()) {
     return {};
   }
 
   QImage out(clipped.width(), clipped.height(), QImage::Format_ARGB32_Premultiplied);
+  out.fill(Qt::transparent);
   const int txMin = clipped.left() / kCloneTileSize;
   const int txMax = clipped.right() / kCloneTileSize;
   const int tyMin = clipped.top() / kCloneTileSize;
@@ -291,6 +389,7 @@ QImage CloneStampEngine::extractRegion(const QRect& region) const {
       const int xStart = std::max(clipped.left(), tileX0);
       const int xEnd = std::min(clipped.right(), tileX0 + kCloneTileSize - 1);
       const int spanW = xEnd - xStart + 1;
+      const int spanH = yEnd - yStart + 1;
 
       const auto it = tiles_.find(makeTileKey(tx, ty));
       if (it != tiles_.end()) {
@@ -302,13 +401,24 @@ QImage CloneStampEngine::extractRegion(const QRect& region) const {
                       (xStart - clipped.left());
           std::memcpy(dst, src, static_cast<std::size_t>(spanW) * sizeof(std::uint32_t));
         }
-      } else {
+      } else if (!baseImage_.isNull()) {
         for (int y = yStart; y <= yEnd; ++y) {
           const auto* src =
               reinterpret_cast<const std::uint32_t*>(baseImage_.constScanLine(y)) + xStart;
           auto* dst = reinterpret_cast<std::uint32_t*>(out.scanLine(y - clipped.top())) +
                       (xStart - clipped.left());
           std::memcpy(dst, src, static_cast<std::size_t>(spanW) * sizeof(std::uint32_t));
+        }
+      } else if (targetReader_) {
+        const QImage fetched =
+            ensurePremultipliedArgb32(targetReader_(QRect(xStart, yStart, spanW, spanH)));
+        if (!fetched.isNull() && fetched.width() == spanW && fetched.height() == spanH) {
+          for (int row = 0; row < spanH; ++row) {
+            const auto* src = reinterpret_cast<const std::uint32_t*>(fetched.constScanLine(row));
+            auto* dst = reinterpret_cast<std::uint32_t*>(out.scanLine(yStart + row - clipped.top())) +
+                        (xStart - clipped.left());
+            std::memcpy(dst, src, static_cast<std::size_t>(spanW) * sizeof(std::uint32_t));
+          }
         }
       }
     }
@@ -332,7 +442,13 @@ CloneStrokePatch CloneStampEngine::endStrokePatch() {
   baseImage_ = {};
   sourceImage_ = {};
   selectionMask_ = {};
+  targetReader_ = {};
+  sourceReader_ = {};
+  selectionMaskObj_.reset();
+  canvasWidth_ = 0;
+  canvasHeight_ = 0;
   tiles_.clear();
+  sourceTiles_.clear();
   strokeDirtyBounds_ = QRect();
   return patch;
 }
@@ -361,7 +477,7 @@ QImage CloneStampEngine::endStroke() {
 }
 
 QColor CloneStampEngine::sampleWorkingPixel(int x, int y) const {
-  if (baseImage_.isNull() || x < 0 || y < 0 || x >= baseImage_.width() || y >= baseImage_.height()) {
+  if (x < 0 || y < 0 || x >= canvasWidth_ || y >= canvasHeight_) {
     return {};
   }
   const int tx = x / kCloneTileSize;
@@ -372,14 +488,23 @@ QColor CloneStampEngine::sampleWorkingPixel(int x, int y) const {
         tile.pixels[static_cast<std::size_t>(y - tile.originY) * tile.width + (x - tile.originX)];
     return QColor::fromRgba(qUnpremultiply(premul));
   }
-  return baseImage_.pixelColor(x, y);
+  if (!baseImage_.isNull()) {
+    return baseImage_.pixelColor(x, y);
+  }
+  if (targetReader_) {
+    const QImage px = ensurePremultipliedArgb32(targetReader_(QRect(x, y, 1, 1)));
+    if (!px.isNull()) {
+      return QColor::fromRgba(qUnpremultiply(px.pixel(0, 0)));
+    }
+  }
+  return {};
 }
 
 QRect CloneStampEngine::stampDab(const QPointF& destCenter) {
-  const int w = baseImage_.width();
-  const int h = baseImage_.height();
-  const int srcW = sourceImage_.width();
-  const int srcH = sourceImage_.height();
+  const int w = canvasWidth_;
+  const int h = canvasHeight_;
+  const int srcW = !sourceImage_.isNull() ? sourceImage_.width() : canvasWidth_;
+  const int srcH = !sourceImage_.isNull() ? sourceImage_.height() : canvasHeight_;
   if (w <= 0 || h <= 0 || srcW <= 0 || srcH <= 0) {
     return {};
   }
@@ -400,6 +525,9 @@ QRect CloneStampEngine::stampDab(const QPointF& destCenter) {
 
   const float flowScale = options_.flow / 100.0f;
   const float opacityScale = options_.opacity / 100.0f;
+  const bool directSource = !sourceImage_.isNull();
+  const bool hasSelImg = !selectionMask_.isNull();
+  const bool hasSelObj = (selectionMaskObj_ != nullptr && !selectionMaskObj_->isEmpty());
 
   bool touched = false;
   int dirtyMinX = maxX;
@@ -432,13 +560,17 @@ QRect CloneStampEngine::stampDab(const QPointF& destCenter) {
 
         const int ky = y - (cy - halfSpan);
         const float* kernelRow = &kernelAlpha_[static_cast<std::size_t>(ky) * kernelDim_];
-        const auto* baseRow = reinterpret_cast<const QRgb*>(baseImage_.constScanLine(y));
-        const auto* srcRow = reinterpret_cast<const QRgb*>(sourceImage_.constScanLine(sy));
-        const std::uint8_t* maskRow =
-            !selectionMask_.isNull() ? selectionMask_.constScanLine(y) : nullptr;
+        const auto* srcDirectRow =
+            directSource ? reinterpret_cast<const QRgb*>(sourceImage_.constScanLine(sy)) : nullptr;
+        const std::uint8_t* maskRow = hasSelImg ? selectionMask_.constScanLine(y) : nullptr;
         const std::size_t tileRowOffset = static_cast<std::size_t>(y - tile.originY) * tile.width;
+        const std::uint32_t* origRow = &tile.origPixels[tileRowOffset];
         std::uint32_t* workRow = &tile.pixels[tileRowOffset];
         std::uint8_t* covRow = &tile.coverage[tileRowOffset];
+
+        int cachedSrcTx = -1;
+        const int srcTy = sy / kCloneTileSize;
+        const SourceTile* cachedSrcTile = nullptr;
 
         for (int x = x0; x <= x1; ++x) {
           const int sx = x + offX;
@@ -449,6 +581,12 @@ QRect CloneStampEngine::stampDab(const QPointF& destCenter) {
           float selScale = 1.0f;
           if (maskRow) {
             const std::uint8_t m = maskRow[x];
+            if (m == 0) {
+              continue;
+            }
+            selScale = m / 255.0f;
+          } else if (hasSelObj) {
+            const std::uint8_t m = selectionMaskObj_->alphaAt(x, y);
             if (m == 0) {
               continue;
             }
@@ -470,8 +608,22 @@ QRect CloneStampEngine::stampDab(const QPointF& destCenter) {
           }
           covRow[lx] = newCovByte;
 
+          QRgb srcPx = 0;
+          if (srcDirectRow) {
+            srcPx = srcDirectRow[sx];
+          } else {
+            const int stx = sx / kCloneTileSize;
+            if (stx != cachedSrcTx || !cachedSrcTile) {
+              cachedSrcTx = stx;
+              cachedSrcTile = &getOrCreateSourceTile(stx, srcTy);
+            }
+            srcPx = cachedSrcTile->pixels
+                [static_cast<std::size_t>(sy - cachedSrcTile->originY) * cachedSrcTile->width +
+                 (sx - cachedSrcTile->originX)];
+          }
+
           const float effAlpha = (newCovByte / 255.0f) * opacityScale * selScale;
-          workRow[lx] = blendPremulOver(baseRow[x], srcRow[sx], effAlpha);
+          workRow[lx] = blendPremulOver(origRow[lx], srcPx, effAlpha);
 
           touched = true;
           dirtyMinX = std::min(dirtyMinX, x);

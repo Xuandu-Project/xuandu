@@ -1,11 +1,13 @@
 #include "pages/painting-restoration/components/PaintingGpuSurface.h"
 
 #include <QFontMetrics>
+#include <QMetaObject>
 #include <QOpenGLContext>
 #include <QOpenGLShaderProgram>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPen>
+#include <QPointer>
 #include <QSurfaceFormat>
 
 #include <algorithm>
@@ -51,6 +53,8 @@ in vec2 vUv;
 in vec2 vImgPos;
 
 uniform sampler2D uTex;
+uniform sampler3D uDisplayLut;
+uniform int uUseDisplayLut;
 uniform vec2 uTexSize;
 uniform vec2 uImageSize;
 uniform vec4 uColor;
@@ -218,6 +222,14 @@ void main() {
     }
   }
 
+  // Optional Working sRGB -> System Monitor ICC 3D LUT (matches Photoshop Display Color Management)
+  if (uUseDisplayLut != 0 && color.a > 1e-4) {
+    vec3 straight = clamp(color.rgb / color.a, 0.0, 1.0);
+    vec3 lutCoord = straight * (32.0 / 33.0) + (0.5 / 33.0);
+    vec3 mapped = texture(uDisplayLut, lutCoord).rgb;
+    color.rgb = mapped * color.a;
+  }
+
   fragColor = color;
 }
 )GLSL";
@@ -318,6 +330,9 @@ void PaintingGpuSurface::setSurface(std::shared_ptr<const ImageSurface> surface)
   blankWidth_ = 0;
   blankHeight_ = 0;
   pendingPatches_.clear();
+  pendingLiveStrokeRectImg_ = QRect();
+  pendingLiveStrokeImage_ = {};
+  liveStrokeNeedsUpload_ = true;
   activeNeedsFullUpload_ = true;
   update();
 }
@@ -343,6 +358,9 @@ void PaintingGpuSurface::adoptCommittedSurface(std::shared_ptr<const ImageSurfac
   }
 
   pendingPatches_.clear();
+  pendingLiveStrokeRectImg_ = QRect();
+  pendingLiveStrokeImage_ = {};
+  liveStrokeNeedsUpload_ = true;
   activeNeedsFullUpload_ = true;
   update();
 }
@@ -355,6 +373,9 @@ void PaintingGpuSurface::setBlankCanvas(int width, int height) {
   hasContent_ = (blankWidth_ > 0 && blankHeight_ > 0);
   blankCanvas_ = hasContent_;
   pendingPatches_.clear();
+  pendingLiveStrokeRectImg_ = QRect();
+  pendingLiveStrokeImage_ = {};
+  liveStrokeNeedsUpload_ = true;
   activeNeedsFullUpload_ = true;
   update();
 }
@@ -371,6 +392,9 @@ void PaintingGpuSurface::clearCanvas() {
   blankWidth_ = 0;
   blankHeight_ = 0;
   pendingPatches_.clear();
+  pendingLiveStrokeRectImg_ = QRect();
+  pendingLiveStrokeImage_ = {};
+  liveStrokeNeedsUpload_ = true;
   activeNeedsFullUpload_ = true;
   underlayNeedsUpload_ = true;
   update();
@@ -454,6 +478,28 @@ void PaintingGpuSurface::uploadDirtyRect(const QRect& dirtyRect, const QImage& r
   update();
 }
 
+void PaintingGpuSurface::setLiveStrokeOverlay(const QRect& rectImg, const QImage& pixels) {
+  if (rectImg.isEmpty() || pixels.isNull()) {
+    clearLiveStrokeOverlay();
+    return;
+  }
+  pendingLiveStrokeRectImg_ = rectImg;
+  pendingLiveStrokeImage_ = ensurePremultipliedArgb32(pixels);
+  liveStrokeNeedsUpload_ = true;
+  update();
+}
+
+void PaintingGpuSurface::clearLiveStrokeOverlay() {
+  const bool hadAny =
+      !liveStrokeRectImg_.isEmpty() || !pendingLiveStrokeRectImg_.isEmpty() || liveStrokeTex_ != 0;
+  pendingLiveStrokeRectImg_ = QRect();
+  pendingLiveStrokeImage_ = {};
+  liveStrokeNeedsUpload_ = true;
+  if (hadAny) {
+    update();
+  }
+}
+
 void PaintingGpuSurface::setViewState(
     const ArtboardRect& artboardLocal,
     double zoomScale,
@@ -513,8 +559,8 @@ void PaintingGpuSurface::drawCloneShowOverlay(
       brushRadiusScreen * 2.0,
       brushRadiusScreen * 2.0);
   const QRectF srcCircleRect(
-      overlay.previewSourceImg->x() - brushRadiusImg,
-      overlay.previewSourceImg->y() - brushRadiusImg,
+      overlay.previewSourceImg->x() - overlay.cloneSourceOriginImg.x() - brushRadiusImg,
+      overlay.previewSourceImg->y() - overlay.cloneSourceOriginImg.y() - brushRadiusImg,
       brushRadiusImg * 2.0,
       brushRadiusImg * 2.0);
   painter.drawImage(destCircleRect, overlay.cloneSourceImage, srcCircleRect);
@@ -1055,6 +1101,8 @@ void PaintingGpuSurface::initializeGL() {
   locSelStepImg_ = shader_->uniformLocation("uSelStepImg");
   locSelWSign_ = shader_->uniformLocation("uSelWSign");
   locSelSrcBounds_ = shader_->uniformLocation("uSelSrcBounds");
+  locDisplayLut_ = shader_->uniformLocation("uDisplayLut");
+  locUseDisplayLut_ = shader_->uniformLocation("uUseDisplayLut");
   locTex_ = shader_->uniformLocation("uTex");
 
   static constexpr float kUnitQuad[12] = {
@@ -1071,6 +1119,8 @@ void PaintingGpuSurface::initializeGL() {
   glBindBuffer(GL_ARRAY_BUFFER, 0);
   glBindVertexArray(0);
 
+  uploadDisplayLutTexture();
+
   glInitialized_ = true;
   glFailed_ = false;
 }
@@ -1080,6 +1130,9 @@ void PaintingGpuSurface::resizeGL(int /*w*/, int /*h*/) {}
 void PaintingGpuSurface::cleanupGlResources() {
   destroyGrid(activeGrid_);
   destroyGrid(underlayGrid_);
+  destroyStreamedTileCache();
+  destroyLiveStrokeTexture();
+  destroyDisplayLutTexture();
   destroySelectionTexture();
   if (vbo_ != 0) {
     glDeleteBuffers(1, &vbo_);
@@ -1091,6 +1144,65 @@ void PaintingGpuSurface::cleanupGlResources() {
   }
   shader_.reset();
   glInitialized_ = false;
+}
+
+void PaintingGpuSurface::destroyStreamedTileCache() {
+  for (const auto& entry : streamedTileLru_) {
+    if (entry.second.textureId != 0) {
+      glDeleteTextures(1, &entry.second.textureId);
+    }
+  }
+  streamedTileLru_.clear();
+  streamedTileMap_.clear();
+  lastStreamLevel_ = -1;
+  lastStreamTileRange_ = QRect();
+}
+
+void PaintingGpuSurface::destroyLiveStrokeTexture() {
+  if (liveStrokeTex_ != 0) {
+    glDeleteTextures(1, &liveStrokeTex_);
+    liveStrokeTex_ = 0;
+  }
+  liveStrokeRectImg_ = QRect();
+}
+
+void PaintingGpuSurface::destroyDisplayLutTexture() {
+  if (displayLutTex_ != 0) {
+    glDeleteTextures(1, &displayLutTex_);
+    displayLutTex_ = 0;
+  }
+  displayLutActive_ = false;
+}
+
+void PaintingGpuSurface::uploadDisplayLutTexture() {
+  destroyDisplayLutTexture();
+  const DisplayColorLut& lut = systemDisplayColorLut();
+  if (!lut.isValid()) {
+    return;
+  }
+  constexpr int N = DisplayColorLut::kGridSize;
+  glGenTextures(1, &displayLutTex_);
+  glBindTexture(GL_TEXTURE_3D, displayLutTex_);
+  glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glTexImage3D(
+      GL_TEXTURE_3D,
+      0,
+      GL_RGB8,
+      N,
+      N,
+      N,
+      0,
+      GL_RGB,
+      GL_UNSIGNED_BYTE,
+      lut.rgbData.data());
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+  glBindTexture(GL_TEXTURE_3D, 0);
+  displayLutActive_ = true;
 }
 
 void PaintingGpuSurface::destroyGrid(TextureGrid& grid) {
@@ -1433,7 +1545,8 @@ void PaintingGpuSurface::drawTextureGrid(
     const TextureGrid& grid,
     bool allowPixelGrid,
     double dpr,
-    const QPointF& offsetImg) {
+    const QPointF& offsetImg,
+    bool stretchToCanvas) {
   if (grid.tiles.empty() || grid.imageWidth <= 0 || grid.imageHeight <= 0 ||
       artboardLocal_.width <= 0.0 || artboardLocal_.height <= 0.0) {
     return;
@@ -1441,18 +1554,31 @@ void PaintingGpuSurface::drawTextureGrid(
 
   const double canvasW = (imageWidth_ > 0) ? imageWidth_ : grid.imageWidth;
   const double canvasH = (imageHeight_ > 0) ? imageHeight_ : grid.imageHeight;
+  const double tileSpaceW = stretchToCanvas ? static_cast<double>(grid.imageWidth) : canvasW;
+  const double tileSpaceH = stretchToCanvas ? static_cast<double>(grid.imageHeight) : canvasH;
   const double shiftVpX = (offsetImg.x() / canvasW) * artboardLocal_.width;
   const double shiftVpY = (offsetImg.y() / canvasH) * artboardLocal_.height;
 
-  const bool usePixelated = zoomScale_ >= kPixelatedZoomThreshold;
-  const bool showGrid = allowPixelGrid && (zoomScale_ >= kPixelGridZoomThreshold);
+  const bool usePixelated = !stretchToCanvas && (zoomScale_ >= kPixelatedZoomThreshold);
+  const bool showGrid =
+      !stretchToCanvas && allowPixelGrid && (zoomScale_ >= kPixelGridZoomThreshold);
+  const double effScale = stretchToCanvas
+                              ? (artboardLocal_.width / std::max(1.0, tileSpaceW))
+                              : zoomScale_;
 
   shader_->setUniformValue(locMode_, 2);
-  shader_->setUniformValue(locImageSize_, static_cast<float>(grid.imageWidth), static_cast<float>(grid.imageHeight));
-  shader_->setUniformValue(locScale_, static_cast<float>(zoomScale_));
+  shader_->setUniformValue(
+      locImageSize_, static_cast<float>(grid.imageWidth), static_cast<float>(grid.imageHeight));
+  shader_->setUniformValue(locScale_, static_cast<float>(effScale));
   shader_->setUniformValue(locDpr_, static_cast<float>(dpr));
   shader_->setUniformValue(locUsePixelated_, usePixelated ? 1 : 0);
   shader_->setUniformValue(locShowPixelGrid_, showGrid ? 1 : 0);
+  shader_->setUniformValue(locUseDisplayLut_, (displayLutActive_ && displayLutTex_ != 0) ? 1 : 0);
+  if (displayLutActive_ && displayLutTex_ != 0) {
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_3D, displayLutTex_);
+    shader_->setUniformValue(locDisplayLut_, 1);
+  }
 
   glActiveTexture(GL_TEXTURE0);
   shader_->setUniformValue(locTex_, 0);
@@ -1464,12 +1590,12 @@ void PaintingGpuSurface::drawTextureGrid(
 
     const double qx =
         artboardLocal_.x + shiftVpX +
-        (static_cast<double>(tile.contentRect.x()) / canvasW) * artboardLocal_.width;
+        (static_cast<double>(tile.contentRect.x()) / tileSpaceW) * artboardLocal_.width;
     const double qy =
         artboardLocal_.y + shiftVpY +
-        (static_cast<double>(tile.contentRect.y()) / canvasH) * artboardLocal_.height;
-    const double qw = (static_cast<double>(tile.contentRect.width()) / canvasW) * artboardLocal_.width;
-    const double qh = (static_cast<double>(tile.contentRect.height()) / canvasH) * artboardLocal_.height;
+        (static_cast<double>(tile.contentRect.y()) / tileSpaceH) * artboardLocal_.height;
+    const double qw = (static_cast<double>(tile.contentRect.width()) / tileSpaceW) * artboardLocal_.width;
+    const double qh = (static_cast<double>(tile.contentRect.height()) / tileSpaceH) * artboardLocal_.height;
 
     const float u0 =
         static_cast<float>(tile.contentRect.x() - tile.texRect.x()) / tile.texRect.width();
@@ -1514,6 +1640,302 @@ void PaintingGpuSurface::drawTextureGrid(
   glBindTexture(GL_TEXTURE_2D, 0);
 }
 
+bool PaintingGpuSurface::drawTiledSurfaceStreamed(double dpr, const QPointF& offsetImg) {
+  if (!pendingSurface_ || !pendingSurface_->isTiled() || imageWidth_ <= 0 || imageHeight_ <= 0 ||
+      artboardLocal_.width <= 0.0 || artboardLocal_.height <= 0.0) {
+    return false;
+  }
+
+  auto pyramid = pendingSurface_->tiledPyramid();
+  if (!pyramid) {
+    return false;
+  }
+
+  const int ovLevel = pyramid->overviewLevel();
+  const double effZoomPhys = std::max(1e-4, zoomScale_ * dpr);
+  const int desiredLevel =
+      std::clamp(static_cast<int>(std::floor(-std::log2(effZoomPhys))), 0, ovLevel);
+
+  // Zoomed out far enough that resident overview already meets screen resolution -> zero streaming!
+  if (desiredLevel >= ovLevel) {
+    drawTextureGrid(activeGrid_, false, dpr, offsetImg, true);
+    return true;
+  }
+
+  const double canvasW = static_cast<double>(imageWidth_);
+  const double canvasH = static_cast<double>(imageHeight_);
+  const double shiftVpX = (offsetImg.x() / canvasW) * artboardLocal_.width;
+  const double shiftVpY = (offsetImg.y() / canvasH) * artboardLocal_.height;
+
+  const double visX0 = std::clamp(
+      (0.0 - (artboardLocal_.x + shiftVpX)) / artboardLocal_.width * canvasW, 0.0, canvasW);
+  const double visX1 = std::clamp(
+      (static_cast<double>(width()) - (artboardLocal_.x + shiftVpX)) / artboardLocal_.width *
+          canvasW,
+      0.0,
+      canvasW);
+  const double visY0 = std::clamp(
+      (0.0 - (artboardLocal_.y + shiftVpY)) / artboardLocal_.height * canvasH, 0.0, canvasH);
+  const double visY1 = std::clamp(
+      (static_cast<double>(height()) - (artboardLocal_.y + shiftVpY)) / artboardLocal_.height *
+          canvasH,
+      0.0,
+      canvasH);
+
+  if (visX1 <= visX0 || visY1 <= visY0) {
+    return true;
+  }
+
+  const int scaleFactor = 1 << desiredLevel;
+  const int maxCols = pyramid->tileCols(desiredLevel);
+  const int maxRows = pyramid->tileRows(desiredLevel);
+  const int tx0 = std::clamp(
+      static_cast<int>(std::floor(visX0 / (scaleFactor * kPyramidTileSize))), 0, maxCols - 1);
+  const int tx1 = std::clamp(
+      static_cast<int>(std::floor((visX1 - 0.001) / (scaleFactor * kPyramidTileSize))),
+      0,
+      maxCols - 1);
+  const int ty0 = std::clamp(
+      static_cast<int>(std::floor(visY0 / (scaleFactor * kPyramidTileSize))), 0, maxRows - 1);
+  const int ty1 = std::clamp(
+      static_cast<int>(std::floor((visY1 - 0.001) / (scaleFactor * kPyramidTileSize))),
+      0,
+      maxRows - 1);
+
+  const QRect tileRange(tx0, ty0, tx1 - tx0 + 1, ty1 - ty0 + 1);
+  if (desiredLevel != lastStreamLevel_ || tileRange != lastStreamTileRange_) {
+    lastStreamLevel_ = desiredLevel;
+    lastStreamTileRange_ = tileRange;
+    ++tileRequestGeneration_;
+    pyramid->setActiveRequestGeneration(tileRequestGeneration_);
+  }
+
+  const double centerTx = (tx0 + tx1) * 0.5;
+  const double centerTy = (ty0 + ty1) * 0.5;
+  struct VisibleTileReq {
+    int tx = 0;
+    int ty = 0;
+    double distSq = 0.0;
+  };
+  std::vector<VisibleTileReq> visibleTiles;
+  visibleTiles.reserve(static_cast<std::size_t>(tileRange.width() * tileRange.height()));
+  for (int ty = ty0; ty <= ty1; ++ty) {
+    for (int tx = tx0; tx <= tx1; ++tx) {
+      const double dx = tx - centerTx;
+      const double dy = ty - centerTy;
+      visibleTiles.push_back({tx, ty, dx * dx + dy * dy});
+    }
+  }
+  std::sort(visibleTiles.begin(), visibleTiles.end(), [](const auto& a, const auto& b) {
+    return a.distSq < b.distSq;
+  });
+
+  const std::uint64_t dirtyRev = pendingSurface_->dirtyTileRevision();
+  const DirtyTileMap* dirtyMap = pendingSurface_->dirtyTiles();
+  int uploadsThisFrame = 0;
+  constexpr int kMaxUploadsPerFrame = 24;
+  bool anyMissingTile = false;
+
+  std::vector<std::pair<QRect, StreamedGpuTileEntry>> readyToDraw;
+  readyToDraw.reserve(visibleTiles.size());
+
+  QPointer<PaintingGpuSurface> safeThis(this);
+  for (const auto& req : visibleTiles) {
+    const TileKey tKey{desiredLevel, req.tx, req.ty};
+    const bool tileIsDirty = (dirtyMap != nullptr && dirtyMap->contains(tKey));
+    const std::uint64_t tileDirtyRev = tileIsDirty ? dirtyRev : 0ULL;
+    const StreamedGpuTileKey gpuKey{pyramid.get(), tileDirtyRev, desiredLevel, req.tx, req.ty};
+    auto it = streamedTileMap_.find(gpuKey);
+    if (it != streamedTileMap_.end()) {
+      streamedTileLru_.splice(streamedTileLru_.begin(), streamedTileLru_, it->second);
+      readyToDraw.emplace_back(
+          pyramid->tileRectInLevel0(desiredLevel, req.tx, req.ty), it->second->second);
+      continue;
+    }
+
+    const QImage ramTile = pendingSurface_->getTileCached(tKey);
+    if (!ramTile.isNull()) {
+      if (uploadsThisFrame < kMaxUploadsPerFrame) {
+        const QImage uploadImg = ensurePremultipliedArgb32(ramTile);
+        GLuint texId = 0;
+        glGenTextures(1, &texId);
+        glBindTexture(GL_TEXTURE_2D, texId);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, uploadImg.bytesPerLine() / 4);
+        glTexImage2D(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA8,
+            uploadImg.width(),
+            uploadImg.height(),
+            0,
+            GL_BGRA,
+            GL_UNSIGNED_BYTE,
+            uploadImg.constBits());
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, 0);
+
+        StreamedGpuTileEntry entry{texId, uploadImg.width(), uploadImg.height()};
+        streamedTileLru_.emplace_front(gpuKey, entry);
+        streamedTileMap_[gpuKey] = streamedTileLru_.begin();
+        while (streamedTileLru_.size() > kMaxStreamedGpuTiles) {
+          const auto& victim = streamedTileLru_.back();
+          if (victim.second.textureId != 0) {
+            glDeleteTextures(1, &victim.second.textureId);
+          }
+          streamedTileMap_.erase(victim.first);
+          streamedTileLru_.pop_back();
+        }
+        ++uploadsThisFrame;
+        readyToDraw.emplace_back(pyramid->tileRectInLevel0(desiredLevel, req.tx, req.ty), entry);
+      } else {
+        anyMissingTile = true;
+      }
+    } else {
+      anyMissingTile = true;
+      pyramid->requestTileAsync(tKey, tileRequestGeneration_, [safeThis](const TileKey&) {
+        if (safeThis) {
+          QMetaObject::invokeMethod(safeThis.data(), "update", Qt::QueuedConnection);
+        }
+      });
+    }
+  }
+
+  if (uploadsThisFrame >= kMaxUploadsPerFrame && anyMissingTile) {
+    QMetaObject::invokeMethod(this, "update", Qt::QueuedConnection);
+  }
+
+  if (anyMissingTile && !activeGrid_.tiles.empty()) {
+    drawTextureGrid(activeGrid_, false, dpr, offsetImg, true);
+  }
+
+  if (readyToDraw.empty()) {
+    return true;
+  }
+
+  const bool usePixelated = (desiredLevel == 0) && (zoomScale_ >= kPixelatedZoomThreshold);
+  const bool showGrid = (desiredLevel == 0) && (zoomScale_ >= kPixelGridZoomThreshold);
+  const double tileTexelScale = zoomScale_ * static_cast<double>(scaleFactor);
+
+  shader_->setUniformValue(locMode_, 2);
+  shader_->setUniformValue(
+      locImageSize_, static_cast<float>(imageWidth_), static_cast<float>(imageHeight_));
+  shader_->setUniformValue(locScale_, static_cast<float>(tileTexelScale));
+  shader_->setUniformValue(locDpr_, static_cast<float>(dpr));
+  shader_->setUniformValue(locUsePixelated_, usePixelated ? 1 : 0);
+  shader_->setUniformValue(locShowPixelGrid_, showGrid ? 1 : 0);
+  shader_->setUniformValue(locUseDisplayLut_, (displayLutActive_ && displayLutTex_ != 0) ? 1 : 0);
+  if (displayLutActive_ && displayLutTex_ != 0) {
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_3D, displayLutTex_);
+    shader_->setUniformValue(locDisplayLut_, 1);
+  }
+
+  glActiveTexture(GL_TEXTURE0);
+  shader_->setUniformValue(locTex_, 0);
+
+  for (const auto& [rectL0, entry] : readyToDraw) {
+    const double qx =
+        artboardLocal_.x + shiftVpX + (static_cast<double>(rectL0.x()) / canvasW) * artboardLocal_.width;
+    const double qy =
+        artboardLocal_.y + shiftVpY + (static_cast<double>(rectL0.y()) / canvasH) * artboardLocal_.height;
+    const double qw = (static_cast<double>(rectL0.width()) / canvasW) * artboardLocal_.width;
+    const double qh = (static_cast<double>(rectL0.height()) / canvasH) * artboardLocal_.height;
+
+    const int maxDim = std::max(entry.width, entry.height);
+    const float maxLod = std::floor(std::log2(static_cast<float>(std::max(1, maxDim))));
+
+    shader_->setUniformValue(
+        locQuadRect_,
+        static_cast<float>(qx),
+        static_cast<float>(qy),
+        static_cast<float>(qw),
+        static_cast<float>(qh));
+    shader_->setUniformValue(locTexCoordRect_, 0.0f, 0.0f, 1.0f, 1.0f);
+    shader_->setUniformValue(
+        locTileOrigin_, static_cast<float>(rectL0.x()), static_cast<float>(rectL0.y()));
+    shader_->setUniformValue(
+        locTileSize_, static_cast<float>(rectL0.width()), static_cast<float>(rectL0.height()));
+    shader_->setUniformValue(
+        locTexSize_, static_cast<float>(entry.width), static_cast<float>(entry.height));
+    shader_->setUniformValue(locMaxLod_, maxLod);
+
+    glBindTexture(GL_TEXTURE_2D, entry.textureId);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+  }
+  glBindTexture(GL_TEXTURE_2D, 0);
+  return true;
+}
+
+void PaintingGpuSurface::drawLiveStrokeOverlay(double dpr) {
+  if (liveStrokeTex_ == 0 || liveStrokeRectImg_.isEmpty() || imageWidth_ <= 0 || imageHeight_ <= 0 ||
+      artboardLocal_.width <= 0.0 || artboardLocal_.height <= 0.0) {
+    return;
+  }
+
+  const double canvasW = static_cast<double>(imageWidth_);
+  const double canvasH = static_cast<double>(imageHeight_);
+  const double qx =
+      artboardLocal_.x + (static_cast<double>(liveStrokeRectImg_.x()) / canvasW) * artboardLocal_.width;
+  const double qy =
+      artboardLocal_.y + (static_cast<double>(liveStrokeRectImg_.y()) / canvasH) * artboardLocal_.height;
+  const double qw =
+      (static_cast<double>(liveStrokeRectImg_.width()) / canvasW) * artboardLocal_.width;
+  const double qh =
+      (static_cast<double>(liveStrokeRectImg_.height()) / canvasH) * artboardLocal_.height;
+
+  const bool usePixelated = (zoomScale_ >= kPixelatedZoomThreshold);
+  const bool showGrid = (zoomScale_ >= kPixelGridZoomThreshold);
+
+  shader_->setUniformValue(locMode_, 2);
+  shader_->setUniformValue(
+      locImageSize_, static_cast<float>(imageWidth_), static_cast<float>(imageHeight_));
+  shader_->setUniformValue(locScale_, static_cast<float>(zoomScale_));
+  shader_->setUniformValue(locDpr_, static_cast<float>(dpr));
+  shader_->setUniformValue(locUsePixelated_, usePixelated ? 1 : 0);
+  shader_->setUniformValue(locShowPixelGrid_, showGrid ? 1 : 0);
+  shader_->setUniformValue(locUseDisplayLut_, (displayLutActive_ && displayLutTex_ != 0) ? 1 : 0);
+  if (displayLutActive_ && displayLutTex_ != 0) {
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_3D, displayLutTex_);
+    shader_->setUniformValue(locDisplayLut_, 1);
+  }
+
+  glActiveTexture(GL_TEXTURE0);
+  shader_->setUniformValue(locTex_, 0);
+  shader_->setUniformValue(
+      locQuadRect_,
+      static_cast<float>(qx),
+      static_cast<float>(qy),
+      static_cast<float>(qw),
+      static_cast<float>(qh));
+  shader_->setUniformValue(locTexCoordRect_, 0.0f, 0.0f, 1.0f, 1.0f);
+  shader_->setUniformValue(
+      locTileOrigin_,
+      static_cast<float>(liveStrokeRectImg_.x()),
+      static_cast<float>(liveStrokeRectImg_.y()));
+  shader_->setUniformValue(
+      locTileSize_,
+      static_cast<float>(liveStrokeRectImg_.width()),
+      static_cast<float>(liveStrokeRectImg_.height()));
+  shader_->setUniformValue(
+      locTexSize_,
+      static_cast<float>(liveStrokeRectImg_.width()),
+      static_cast<float>(liveStrokeRectImg_.height()));
+  const int maxDim = std::max(liveStrokeRectImg_.width(), liveStrokeRectImg_.height());
+  shader_->setUniformValue(
+      locMaxLod_, std::floor(std::log2(static_cast<float>(std::max(1, maxDim)))));
+
+  glBindTexture(GL_TEXTURE_2D, liveStrokeTex_);
+  glDrawArrays(GL_TRIANGLES, 0, 6);
+  glBindTexture(GL_TEXTURE_2D, 0);
+}
+
 void PaintingGpuSurface::paintGL() {
   if (!glInitialized_ || glFailed_ || !shader_) {
     return;
@@ -1528,8 +1950,12 @@ void PaintingGpuSurface::paintGL() {
     if (pendingSurface_ && pendingSurface_->isValid()) {
       uploadFullImageToGrid(pendingSurface_->fullImage(), activeGrid_);
       uploadedSurfacePtr_ = pendingSurface_.get();
+      if (!pendingSurface_->isTiled() && !streamedTileLru_.empty()) {
+        destroyStreamedTileCache();
+      }
     } else {
       destroyGrid(activeGrid_);
+      destroyStreamedTileCache();
       uploadedSurfacePtr_ = nullptr;
     }
     activeNeedsFullUpload_ = false;
@@ -1564,6 +1990,38 @@ void PaintingGpuSurface::paintGL() {
       applyPatchToGrid(patch, activeGrid_);
     }
     pendingPatches_.clear();
+  }
+
+  if (liveStrokeNeedsUpload_) {
+    if (pendingLiveStrokeImage_.isNull() || pendingLiveStrokeRectImg_.isEmpty()) {
+      destroyLiveStrokeTexture();
+    } else {
+      if (liveStrokeTex_ == 0) {
+        glGenTextures(1, &liveStrokeTex_);
+      }
+      glBindTexture(GL_TEXTURE_2D, liveStrokeTex_);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, pendingLiveStrokeImage_.bytesPerLine() / 4);
+      glTexImage2D(
+          GL_TEXTURE_2D,
+          0,
+          GL_RGBA8,
+          pendingLiveStrokeImage_.width(),
+          pendingLiveStrokeImage_.height(),
+          0,
+          GL_BGRA,
+          GL_UNSIGNED_BYTE,
+          pendingLiveStrokeImage_.constBits());
+      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+      glGenerateMipmap(GL_TEXTURE_2D);
+      glBindTexture(GL_TEXTURE_2D, 0);
+      liveStrokeRectImg_ = pendingLiveStrokeRectImg_;
+    }
+    liveStrokeNeedsUpload_ = false;
   }
 
   // Regenerate mipmaps when zoomed out (lod > 0) or after stroke ends
@@ -1611,9 +2069,27 @@ void PaintingGpuSurface::paintGL() {
       drawTextureGrid(underlayGrid_, false, dpr);
     }
 
-    // Active layer (Catmull-Rom Bicubic < 200%, exact nearest + pixel grid >= 200%/600%)
-    // Clipped cleanly to artRect via hardware scissor when Move Tool shifts the active layer live!
-    if (!activeGrid_.tiles.empty()) {
+    // Active layer: Out-of-Core BigTIFF viewport tile streaming OR standard texture grid
+    if (pendingSurface_ && pendingSurface_->isTiled()) {
+      const bool needsScissor =
+          std::abs(activeLayerOffsetImg_.x()) > 1e-4 ||
+          std::abs(activeLayerOffsetImg_.y()) > 1e-4;
+      if (needsScissor) {
+        const int sx = std::max(0, static_cast<int>(std::floor(artRect.left() * dpr)));
+        const int syTop = std::max(0, static_cast<int>(std::floor(artRect.top() * dpr)));
+        const int sxRight = std::min(physW, static_cast<int>(std::ceil(artRect.right() * dpr)));
+        const int syBot = std::min(physH, static_cast<int>(std::ceil(artRect.bottom() * dpr)));
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(sx, std::max(0, physH - syBot), std::max(0, sxRight - sx), std::max(0, syBot - syTop));
+      }
+      drawTiledSurfaceStreamed(dpr, activeLayerOffsetImg_);
+      if (liveStrokeTex_ != 0 && !liveStrokeRectImg_.isEmpty()) {
+        drawLiveStrokeOverlay(dpr);
+      }
+      if (needsScissor) {
+        glDisable(GL_SCISSOR_TEST);
+      }
+    } else if (!activeGrid_.tiles.empty()) {
       const bool needsScissor =
           std::abs(activeLayerOffsetImg_.x()) > 1e-4 ||
           std::abs(activeLayerOffsetImg_.y()) > 1e-4 ||
@@ -1627,7 +2103,7 @@ void PaintingGpuSurface::paintGL() {
         glEnable(GL_SCISSOR_TEST);
         glScissor(sx, std::max(0, physH - syBot), std::max(0, sxRight - sx), std::max(0, syBot - syTop));
       }
-      drawTextureGrid(activeGrid_, true, dpr, activeLayerOffsetImg_);
+      drawTextureGrid(activeGrid_, true, dpr, activeLayerOffsetImg_, false);
       if (needsScissor) {
         glDisable(GL_SCISSOR_TEST);
       }

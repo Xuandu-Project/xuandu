@@ -119,6 +119,13 @@ class PaintingWorkspace : public QWidget {
   void syncUiFromDocument(bool rebuildTracks);
   void syncCanvasFromActiveLayer();
   void emitHistoryState();
+  bool isBusy() const { return importing_ || busy_; }
+  bool runBusyTask(
+      const QString& title,
+      const QString& item,
+      const QString& initialStage,
+      double initialFraction,
+      const std::function<void(const std::function<void(const QString&, double)>& report)>& work);
 
   PaintingActiveTool activeTool_ = PaintingActiveTool::None;
   MoveToolUiOptions moveOptions_;
@@ -127,6 +134,7 @@ class PaintingWorkspace : public QWidget {
   SpotHealingUiOptions spotOptions_;
   std::optional<int> customTrackHeight_;
   bool importing_ = false;
+  bool busy_ = false;
   QString lastOpenDirectory_;
   QString lastCanvasLayerId_;
 

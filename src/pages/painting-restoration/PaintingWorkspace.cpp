@@ -20,6 +20,7 @@
 
 #include "app/AppTheme.h"
 #include "components/ImageProgressDialog.h"
+#include "components/TaskProgressRunner.h"
 #include "core/imaging/CloneStampEngine.h"
 #include "pages/painting-restoration/PaintingLayoutMetrics.h"
 #include "pages/painting-restoration/components/ColorRangeDialog.h"
@@ -337,7 +338,18 @@ void PaintingWorkspace::buildUi() {
       this,
       [this](const QPointF& imagePoint, ColorRangeEyedropperMode mode) {
         if (colorRangeDialog_ && colorRangeDialog_->isVisible()) {
-          colorRangeDialog_->applySampleFromImage(imagePoint, mode);
+          QPointF samplePt = imagePoint;
+          if (const PaintingLayerRecord* active = document_.activeLayer();
+              active && active->surface && active->surface->isTiled()) {
+            const QSize disp = document_.layerCanvasDisplaySize(active->id);
+            const QSize ov = active->surface->overviewImage().size();
+            if (disp.width() > 0 && disp.height() > 0 && !ov.isEmpty() && disp != ov &&
+                static_cast<std::int64_t>(disp.width()) * disp.height() > 64LL * 1024 * 1024) {
+              samplePt.setX(imagePoint.x() * static_cast<double>(ov.width()) / disp.width());
+              samplePt.setY(imagePoint.y() * static_cast<double>(ov.height()) / disp.height());
+            }
+          }
+          colorRangeDialog_->applySampleFromImage(samplePt, mode);
         }
       });
 
@@ -633,8 +645,33 @@ void PaintingWorkspace::setActiveTool(PaintingActiveTool tool) {
   }
 }
 
+bool PaintingWorkspace::runBusyTask(
+    const QString& title,
+    const QString& item,
+    const QString& initialStage,
+    double initialFraction,
+    const std::function<void(const std::function<void(const QString&, double)>& report)>& work) {
+  if (isBusy()) {
+    return false;
+  }
+  busy_ = true;
+  struct BusyGuard {
+    bool& flag;
+    ~BusyGuard() { flag = false; }
+  } guard{busy_};
+
+  TaskProgressConfig cfg;
+  cfg.title = title;
+  cfg.item = item;
+  cfg.initialStage = initialStage;
+  cfg.initialFraction = initialFraction;
+  cfg.showDelayMs = 120;
+  runTaskWithProgress(this, cfg, work);
+  return true;
+}
+
 void PaintingWorkspace::createNewLayer() {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
   if (document_.createNewLayer() != nullptr) {
@@ -644,7 +681,7 @@ void PaintingWorkspace::createNewLayer() {
 }
 
 void PaintingWorkspace::duplicateSelection() {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
   if (document_.duplicateSelection()) {
@@ -654,7 +691,7 @@ void PaintingWorkspace::duplicateSelection() {
 }
 
 void PaintingWorkspace::createNewGroup(bool groupSelectedLayers) {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
   if (document_.createNewGroup(groupSelectedLayers) != nullptr) {
@@ -667,7 +704,7 @@ void PaintingWorkspace::moveLayers(
     const std::vector<QString>& layerIds,
     const QString& targetGroupId,
     int targetIndex) {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
   if (document_.moveLayers(layerIds, targetGroupId, targetIndex)) {
@@ -677,7 +714,7 @@ void PaintingWorkspace::moveLayers(
 }
 
 void PaintingWorkspace::deleteLayers(const std::vector<QString>& layerIds) {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
   closeColorRangeSession();
@@ -688,67 +725,113 @@ void PaintingWorkspace::deleteLayers(const std::vector<QString>& layerIds) {
 }
 
 void PaintingWorkspace::selectAllSelection() {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
-  if (document_.selectAllSelection()) {
+  bool ok = false;
+  runBusyTask(
+      QStringLiteral("全选"),
+      QStringLiteral("正在生成全画布选区"),
+      QStringLiteral("正在分配选区蒙版..."),
+      -1.0,
+      [&](const TaskProgressCallback&) { ok = document_.selectAllSelection(); });
+  if (ok) {
     syncUiFromDocument(false);
     emitHistoryState();
   }
 }
 
 void PaintingWorkspace::deselectSelection() {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
-  if (document_.clearPixelSelection()) {
+  bool ok = false;
+  if (document_.hasFloatingSelection()) {
+    runBusyTask(
+        QStringLiteral("取消选区"),
+        QStringLiteral("正在合并浮动选区像素"),
+        QStringLiteral("正在写入图层并更新金字塔..."),
+        -1.0,
+        [&](const TaskProgressCallback&) { ok = document_.clearPixelSelection(); });
+  } else {
+    ok = document_.clearPixelSelection();
+  }
+  if (ok) {
     syncUiFromDocument(false);
     emitHistoryState();
   }
 }
 
 void PaintingWorkspace::invertSelection() {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
-  if (document_.invertPixelSelection()) {
+  bool ok = false;
+  runBusyTask(
+      QStringLiteral("反选"),
+      QStringLiteral("正在计算反向选区"),
+      QStringLiteral("正在反转选区蒙版..."),
+      -1.0,
+      [&](const TaskProgressCallback&) { ok = document_.invertPixelSelection(); });
+  if (ok) {
     syncUiFromDocument(false);
     emitHistoryState();
   }
 }
 
 void PaintingWorkspace::clearSelectedPixels() {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
-  if (document_.clearSelectedPixels()) {
+  bool ok = false;
+  runBusyTask(
+      QStringLiteral("清除选区内容"),
+      QStringLiteral("正在清除所选区域像素"),
+      QStringLiteral("正在读写图像区域..."),
+      -1.0,
+      [&](const TaskProgressCallback&) { ok = document_.clearSelectedPixels(); });
+  if (ok) {
     syncUiFromDocument(true);
     emitHistoryState();
   }
 }
 
 void PaintingWorkspace::layerViaCopy() {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
-  if (document_.layerViaSelection(false) != nullptr) {
+  bool ok = false;
+  runBusyTask(
+      QStringLiteral("通过拷贝的图层"),
+      QStringLiteral("正在提取选区内容并新建图层"),
+      QStringLiteral("正在复制所选像素..."),
+      -1.0,
+      [&](const TaskProgressCallback&) { ok = (document_.layerViaSelection(false) != nullptr); });
+  if (ok) {
     syncUiFromDocument(true);
     emitHistoryState();
   }
 }
 
 void PaintingWorkspace::layerViaCut() {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
-  if (document_.layerViaSelection(true) != nullptr) {
+  bool ok = false;
+  runBusyTask(
+      QStringLiteral("通过剪切的图层"),
+      QStringLiteral("正在剪切选区内容并新建图层"),
+      QStringLiteral("正在剪切像素并更新原图层..."),
+      -1.0,
+      [&](const TaskProgressCallback&) { ok = (document_.layerViaSelection(true) != nullptr); });
+  if (ok) {
     syncUiFromDocument(true);
     emitHistoryState();
   }
 }
 
 void PaintingWorkspace::beginSelectionTransform(SelectionTransformMode mode) {
-  if (importing_ || !canvas_ || !document_.hasPixelSelection()) {
+  if (isBusy() || !canvas_ || !document_.hasPixelSelection()) {
     return;
   }
   closeColorRangeSession();
@@ -792,17 +875,24 @@ void PaintingWorkspace::handleSelectionTransformCommitted(
   if (inspector_) {
     inspector_->setSelectionTransformState(false, SelectionTransformMode::Distort);
   }
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
-  if (document_.transformPixelSelection(destQuad)) {
+  bool ok = false;
+  runBusyTask(
+      QStringLiteral("变换选区"),
+      QStringLiteral("正在应用选区扭曲变形"),
+      QStringLiteral("正在执行透视重采样..."),
+      -1.0,
+      [&](const TaskProgressCallback&) { ok = document_.transformPixelSelection(destQuad); });
+  if (ok) {
     syncUiFromDocument(false);
     emitHistoryState();
   }
 }
 
 bool PaintingWorkspace::canOpenColorRange() const {
-  if (importing_) {
+  if (isBusy()) {
     return false;
   }
   const PaintingLayerRecord* active = document_.activeLayer();
@@ -852,7 +942,15 @@ void PaintingWorkspace::openColorRangeDialog() {
     });
   }
 
-  colorRangeDialog_->setSourceImage(document_.buildLayerTargetImage(active->id));
+  const QString activeId = active->id;
+  QImage targetImg;
+  runBusyTask(
+      QStringLiteral("色彩范围"),
+      QStringLiteral("正在准备色彩采样视图"),
+      QStringLiteral("正在读取图层图像数据..."),
+      -1.0,
+      [&](const TaskProgressCallback&) { targetImg = document_.buildLayerTargetImage(activeId); });
+  colorRangeDialog_->setSourceImage(targetImg);
   if (canvas_) {
     canvas_->setColorRangeSampling(true, colorRangeDialog_->eyedropperMode());
   }
@@ -862,13 +960,22 @@ void PaintingWorkspace::openColorRangeDialog() {
 }
 
 bool PaintingWorkspace::applyColorRangeSelection(const ColorRangeParams& params) {
-  if (importing_) {
+  if (isBusy()) {
     return false;
   }
   if (tools_ && !params.samples.empty() && params.samples.back().color.isValid()) {
     tools_->setSelectedColor(params.samples.back().color);
   }
-  if (document_.applyColorRangeSelection(params)) {
+  bool ok = false;
+  runBusyTask(
+      QStringLiteral("色彩范围"),
+      QStringLiteral("正在计算色彩选区"),
+      QStringLiteral("正在准备图像色彩数据..."),
+      0.08,
+      [&](const TaskProgressCallback& report) {
+        ok = document_.applyColorRangeSelection(params, report);
+      });
+  if (ok) {
     syncUiFromDocument(false);
     emitHistoryState();
     return true;
@@ -884,20 +991,42 @@ void PaintingWorkspace::closeColorRangeSession() {
 }
 
 void PaintingWorkspace::moveActiveContent(int dx, int dy, bool duplicate) {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
-  if (document_.moveActiveContent(dx, dy, duplicate)) {
+  bool ok = false;
+  if (document_.hasPixelSelection() || document_.hasFloatingSelection()) {
+    runBusyTask(
+        duplicate ? QStringLiteral("复制并移动选区") : QStringLiteral("移动选区内容"),
+        QStringLiteral("正在更新选区像素"),
+        QStringLiteral("正在读写图层分块..."),
+        -1.0,
+        [&](const TaskProgressCallback&) { ok = document_.moveActiveContent(dx, dy, duplicate); });
+  } else {
+    ok = document_.moveActiveContent(dx, dy, duplicate);
+  }
+  if (ok) {
     syncUiFromDocument(true);
     emitHistoryState();
   }
 }
 
 void PaintingWorkspace::alignActiveContent(MoveAlignMode mode) {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
-  if (document_.alignActiveContent(mode)) {
+  bool ok = false;
+  if (document_.hasPixelSelection() || document_.hasFloatingSelection()) {
+    runBusyTask(
+        QStringLiteral("对齐内容"),
+        QStringLiteral("正在对齐选区像素"),
+        QStringLiteral("正在读写图层分块..."),
+        -1.0,
+        [&](const TaskProgressCallback&) { ok = document_.alignActiveContent(mode); });
+  } else {
+    ok = document_.alignActiveContent(mode);
+  }
+  if (ok) {
     syncUiFromDocument(true);
     emitHistoryState();
   }
@@ -933,7 +1062,7 @@ void PaintingWorkspace::stepSpotBrushHardness(bool increase) {
 }
 
 void PaintingWorkspace::undo() {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
   if (document_.undo()) {
@@ -943,7 +1072,7 @@ void PaintingWorkspace::undo() {
 }
 
 void PaintingWorkspace::redo() {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
   if (document_.redo()) {
@@ -953,7 +1082,7 @@ void PaintingWorkspace::redo() {
 }
 
 void PaintingWorkspace::openFilesDialog() {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
 
@@ -972,7 +1101,7 @@ void PaintingWorkspace::openFilesDialog() {
 }
 
 void PaintingWorkspace::importFiles(const QStringList& filePaths) {
-  if (importing_ || filePaths.isEmpty()) {
+  if (isBusy() || filePaths.isEmpty()) {
     return;
   }
 
@@ -1086,11 +1215,24 @@ void PaintingWorkspace::finishImport(
 }
 
 void PaintingWorkspace::handleCloneStrokePatchCommitted(const CloneStrokePatch& patch) {
+  if (isBusy()) {
+    return;
+  }
   const PaintingLayerRecord* active = document_.activeLayer();
   if (!active || !patch.isValid()) {
     return;
   }
-  if (document_.commitLayerPatch(active->id, patch)) {
+  const QString activeId = active->id;
+  bool ok = false;
+  runBusyTask(
+      QStringLiteral("应用画笔修改"),
+      QStringLiteral("正在更新图像与分块金字塔"),
+      QStringLiteral("正在准备图层快照..."),
+      0.10,
+      [&](const TaskProgressCallback& report) {
+        ok = document_.commitLayerPatch(activeId, patch, report);
+      });
+  if (ok) {
     syncUiFromDocument(true);
     emitHistoryState();
   }
@@ -1099,18 +1241,27 @@ void PaintingWorkspace::handleCloneStrokePatchCommitted(const CloneStrokePatch& 
 void PaintingWorkspace::handleLassoPolygonCompleted(
     const std::vector<QPointF>& imagePoints,
     LassoSelectionMode effectiveMode) {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
-  if (document_.applyLassoPolygon(
-          imagePoints, effectiveMode, lassoOptions_.antiAlias, lassoOptions_.featherPx)) {
+  bool ok = false;
+  runBusyTask(
+      QStringLiteral("套索选区"),
+      QStringLiteral("正在生成与羽化选区"),
+      QStringLiteral("正在光栅化选区路径..."),
+      0.20,
+      [&](const TaskProgressCallback& report) {
+        ok = document_.applyLassoPolygon(
+            imagePoints, effectiveMode, lassoOptions_.antiAlias, lassoOptions_.featherPx, report);
+      });
+  if (ok) {
     syncUiFromDocument(false);
     emitHistoryState();
   }
 }
 
 void PaintingWorkspace::handleSelectionTranslateRequested(int dx, int dy) {
-  if (importing_) {
+  if (isBusy()) {
     return;
   }
   if (document_.translatePixelSelection(dx, dy)) {
@@ -1152,15 +1303,19 @@ void PaintingWorkspace::refreshCloneSources() {
   }
   if (!document_.activeLayer()) {
     canvas_->setCloneSources({}, {});
+    canvas_->setCloneSourceReader({});
     return;
   }
 
   if (activeTool_ == PaintingActiveTool::CloneStamp) {
-    QImage sourceImg = document_.buildCloneSourceImage(cloneOptions_.sampleMode);
-    QImage underlayImg = (cloneOptions_.sampleMode == CloneSampleMode::AllLayers)
-                             ? document_.buildUnderlayImage()
-                             : QImage{};
+    const CloneSampleMode mode = cloneOptions_.sampleMode;
+    QImage sourceImg = document_.buildCloneSourceImage(mode);
+    QImage underlayImg =
+        (mode == CloneSampleMode::AllLayers) ? document_.buildUnderlayImage() : QImage{};
     canvas_->setCloneSources(std::move(sourceImg), std::move(underlayImg));
+    canvas_->setCloneSourceReader([this, mode](const QRect& canvasRect) {
+      return document_.readCompositeRegion(canvasRect, mode);
+    });
     return;
   }
 
@@ -1171,10 +1326,14 @@ void PaintingWorkspace::refreshCloneSources() {
     QImage underlayImg =
         spotOptions_.sampleAllLayers ? document_.buildUnderlayImage() : QImage{};
     canvas_->setCloneSources(std::move(sourceImg), std::move(underlayImg));
+    canvas_->setCloneSourceReader([this, mode](const QRect& canvasRect) {
+      return document_.readCompositeRegion(canvasRect, mode);
+    });
     return;
   }
 
   canvas_->setCloneSources({}, {});
+  canvas_->setCloneSourceReader({});
 }
 
 void PaintingWorkspace::syncUiFromDocument(bool rebuildTracks) {
@@ -1232,11 +1391,16 @@ void PaintingWorkspace::syncCanvasFromActiveLayer() {
   }
   lastCanvasLayerId_ = layer->id;
 
+  const QSize dispSize = document_.layerCanvasDisplaySize(layer->id);
   if (layer->kind == PaintingLayerKind::Image && layer->surface && layer->surface->isValid()) {
     canvas_->setSurface(layer->surface, sameLayer);
-    canvas_->setLayerGeometry(layer->width, layer->height, QPoint(layer->offsetX, layer->offsetY));
+    canvas_->setLayerGeometry(
+        dispSize.width(), dispSize.height(), QPoint(layer->offsetX, layer->offsetY));
   } else {
-    canvas_->setBlankCanvas(layer->width, layer->height, sameLayer);
+    canvas_->setBlankCanvas(
+        dispSize.width() > 0 ? dispSize.width() : layer->width,
+        dispSize.height() > 0 ? dispSize.height() : layer->height,
+        sameLayer);
   }
 
   const auto& floating = document_.floatingSelection();

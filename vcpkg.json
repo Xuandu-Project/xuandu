@@ -3,5 +3,8 @@
   "name": "xuandu-qt",
   "version-string": "0.1.0",
   "description": "玄牍 - 文物修复软件 (Qt 6 / C++20)",
-  "dependencies": []
+  "dependencies": [
+    "tiff",
+    "lcms"
+  ]
 }

@@ -7,6 +7,9 @@
 
 #include <array>
 
+#include "core/imaging/ColorManagement.h"
+#include "core/imaging/TiledImagePyramid.h"
+
 namespace xuandu {
 
 namespace {
@@ -44,6 +47,10 @@ QSize orientedHeaderSize(const QImageReader& reader) {
     size.transpose();
   }
   return size;
+}
+
+bool isTiffExtension(const QString& suffixLower) {
+  return suffixLower == QLatin1StringView("tif") || suffixLower == QLatin1StringView("tiff");
 }
 
 }  // namespace
@@ -98,7 +105,33 @@ ImageLoadResult loadImageFromFile(
     return result;
   }
 
-  emitProgress(onProgress, QStringLiteral("正在读取图像头信息"), 0.08);
+  emitProgress(onProgress, QStringLiteral("正在读取图像头信息与 ICC 色彩配置"), 0.06);
+
+  const QString extLower = fileInfo.suffix().toLower();
+  QByteArray tiffIccProfile;
+
+  // Photoshop-grade BigTIFF Out-of-Core Tiled Pyramid path for ultra-large TIFFs (> 64 MP or > 4 GB)!
+  if (isTiffExtension(extLower)) {
+    int tiffW = 0;
+    int tiffH = 0;
+    if (TiledImagePyramid::probeTiffDimensions(filePath, tiffW, tiffH, &tiffIccProfile)) {
+      const DisplayDimensions check = computeDisplayDimensions(tiffW, tiffH);
+      if (check.isProxy || fileInfo.size() > 512LL * 1024LL * 1024LL) {
+        QString tiffErr;
+        auto pyramid = TiledImagePyramid::openTiff(
+            filePath,
+            [&](const TiledOpenProgress& prog) { emitProgress(onProgress, prog.stage, prog.fraction); },
+            &tiffErr);
+        if (pyramid) {
+          result.surface = ImageSurface::fromTiledPyramid(std::move(pyramid), QStringLiteral("tif"));
+          if (result.surface && result.surface->isValid()) {
+            emitProgress(onProgress, QStringLiteral("即将完成"), 0.98);
+            return result;
+          }
+        }
+      }
+    }
+  }
 
   // Disable Qt 6's default 128 MB decode cap so large high-resolution painting scans open cleanly.
   QImageReader::setAllocationLimit(0);
@@ -123,8 +156,6 @@ ImageLoadResult loadImageFromFile(
               .arg(originalWidth)
               .arg(originalHeight),
           0.25);
-      // Note: QImageReader::setScaledSize operates in pre-transform coordinates when autoTransform
-      // is enabled on some codecs, so map back to raw orientation if transposed.
       QSize scaledTarget(display.width, display.height);
       if (reader.size().isValid() && reader.size() != headerSize) {
         scaledTarget.transpose();
@@ -138,6 +169,41 @@ ImageLoadResult loadImageFromFile(
   }
 
   QImage decoded = reader.read();
+
+  // If Qt's built-in TIFF codec failed (e.g., CMYK / 16-bit / BigTIFF), fall back directly to libtiff + lcms2!
+  if (decoded.isNull() && isTiffExtension(extLower)) {
+    QString tiffErr;
+    auto pyramid = TiledImagePyramid::openTiff(
+        filePath,
+        [&](const TiledOpenProgress& prog) { emitProgress(onProgress, prog.stage, prog.fraction); },
+        &tiffErr);
+    if (pyramid) {
+      const DisplayDimensions check = computeDisplayDimensions(pyramid->width(), pyramid->height());
+      if (!check.isProxy) {
+        QImage full = pyramid->readRegionSync(QRect(0, 0, pyramid->width(), pyramid->height()));
+        if (!full.isNull()) {
+          result.surface = ImageSurface::fromDecodedImage(
+              std::move(full),
+              pyramid->width(),
+              pyramid->height(),
+              false,
+              QStringLiteral("tif"),
+              fileInfo.size());
+          if (result.surface && result.surface->isValid()) {
+            emitProgress(onProgress, QStringLiteral("即将完成"), 0.98);
+            return result;
+          }
+        }
+      } else {
+        result.surface = ImageSurface::fromTiledPyramid(std::move(pyramid), QStringLiteral("tif"));
+        if (result.surface && result.surface->isValid()) {
+          emitProgress(onProgress, QStringLiteral("即将完成"), 0.98);
+          return result;
+        }
+      }
+    }
+  }
+
   if (decoded.isNull()) {
     result.errorMessage = reader.errorString().isEmpty()
                               ? QStringLiteral("无法解析图像，文件可能已损坏或格式不受支持。")
@@ -150,22 +216,26 @@ ImageLoadResult loadImageFromFile(
     originalHeight = decoded.height();
   }
 
-  // Fallback scale if a decoder ignored setScaledSize on an extreme-resolution file
+  // Apply LittleCMS 2 ICC Color Management (Adobe RGB / ProPhoto / Display P3 / 16-bit -> Working sRGB)
+  emitProgress(onProgress, QStringLiteral("正在执行 ICC 色彩空间转换"), 0.52);
+  decoded = convertImageToWorkingSrgb(std::move(decoded), tiffIccProfile);
+
+  // Fallback scale if a decoder ignored setScaledSize on an extreme-resolution non-TIFF file
   const DisplayDimensions postCheck = computeDisplayDimensions(decoded.width(), decoded.height());
   if (postCheck.isProxy) {
     isProxy = true;
-    emitProgress(onProgress, QStringLiteral("正在优化超大图显示表面"), 0.60);
+    emitProgress(onProgress, QStringLiteral("正在优化超大图显示表面"), 0.65);
     decoded = decoded.scaled(
         postCheck.width, postCheck.height, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
   }
 
-  emitProgress(onProgress, QStringLiteral("正在构建多级缩放金字塔与缩略图"), 0.72);
+  emitProgress(onProgress, QStringLiteral("正在构建多级缩放金字塔与缩略图"), 0.76);
   result.surface = ImageSurface::fromDecodedImage(
       std::move(decoded),
       originalWidth,
       originalHeight,
       isProxy,
-      format.isEmpty() ? fileInfo.suffix().toLower() : format,
+      format.isEmpty() ? extLower : format,
       fileInfo.size());
 
   if (!result.surface || !result.surface->isValid()) {

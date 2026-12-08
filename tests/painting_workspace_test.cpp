@@ -24,17 +24,23 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <thread>
+
+#include <tiffio.h>
 
 #include "app/AppRoutes.h"
 #include "app/AppTheme.h"
 #include "app/MainWindow.h"
+#include "components/TaskProgressRunner.h"
 #include "core/imaging/CloneStampEngine.h"
+#include "core/imaging/ColorManagement.h"
 #include "core/imaging/ColorRangeEngine.h"
 #include "core/imaging/GpuProbe.h"
 #include "core/imaging/ImageLoader.h"
 #include "core/imaging/ImageSurface.h"
 #include "core/imaging/SelectionMask.h"
 #include "core/imaging/SpotHealingEngine.h"
+#include "core/imaging/TiledImagePyramid.h"
 #include "core/imaging/ViewportResampler.h"
 #include "pages/painting-restoration/PaintingDocumentModel.h"
 #include "pages/painting-restoration/PaintingLayoutMetrics.h"
@@ -111,9 +117,15 @@ void testPaintingLayoutMetrics() {
 void testViewportCameraMath() {
   using namespace xuandu;
 
-  CHECK(std::abs(clampViewportZoom(0.01) - kMinViewportZoom) < 1e-9);
+  CHECK(std::abs(clampViewportZoom(0.001) - kMinViewportZoom) < 1e-9);
   CHECK(std::abs(clampViewportZoom(99.0) - kMaxViewportZoom) < 1e-9);
   CHECK(std::abs(clampViewportZoom(1.5) - 1.5) < 1e-9);
+
+  // Ultra-tall 10GB TIFF proxy (5330 x 12006) fits completely inside a 900x600 viewport without bottom clipping!
+  const ViewportCamera tallFit = computeFitCamera(900.0, 600.0, 5330.0, 12006.0, 24.0);
+  const ArtboardRect tallArt = computeArtboardRect(tallFit, 900.0, 600.0, 5330.0, 12006.0, 1.0);
+  CHECK(tallArt.height <= 600.0 - 47.0);
+  CHECK(tallArt.y >= 23.0 && tallArt.y + tallArt.height <= 600.0 - 23.0);
 
   const ViewportCamera fit = computeFitCamera(1048, 848, 2000, 1000, 24);
   CHECK(fit.isFitted);
@@ -339,6 +351,46 @@ void testPhotoshopDocumentModel() {
   CHECK(doc.undo());
   CHECK(doc.layerCount() == countBeforeDel);
   CHECK(doc.groups()[2].layers.size() == 3);
+
+  // 15. Giant HD Proxy TIFF (e.g. 10GB 12472x28091 decoded as 533x1200 proxy):
+  // Canvas display dimensions MUST match proxy display size so image fills 100% of artboard (zero empty margin),
+  // even after non-destructive Move Tool offset, while retaining original 12472x28091 metadata!
+  {
+    PaintingDocumentModel proxyDoc;
+    QImage proxyImg(533, 1200, QImage::Format_ARGB32_Premultiplied);
+    proxyImg.fill(QColor(0xc8, 0x9e, 0x5c, 255));
+    auto proxySurf = ImageSurface::fromDecodedImage(
+        proxyImg, 12472, 28091, true, QStringLiteral("tif"), 10'737'418'240LL);
+    CHECK(proxySurf != nullptr && proxySurf->isProxy());
+    ImageLoadResult proxyRes;
+    proxyRes.surface = proxySurf;
+    proxyRes.displayName = QStringLiteral("千手千眼观世音菩萨.tif");
+    proxyRes.sourcePath = QStringLiteral("giant.tif");
+    CHECK(proxyDoc.appendImageLayers({proxyRes}) == 1);
+    const auto* proxyLayer = proxyDoc.activeLayer();
+    CHECK(proxyLayer != nullptr);
+    CHECK(proxyLayer->width == 12472 && proxyLayer->height == 28091);
+    CHECK(proxyDoc.layerCanvasDisplaySize(proxyLayer->id) == QSize(533, 1200));
+
+    // Rendered target fills edge-to-edge (bottom-right corner opaque, not empty checkerboard!)
+    const QImage rendered0 = proxyDoc.buildLayerTargetImage(proxyLayer->id);
+    CHECK(rendered0.size() == QSize(533, 1200));
+    CHECK(rendered0.pixelColor(532, 1199).alpha() == 255);
+
+    // Moving proxy layer keeps canvasDisplaySize == (533, 1200) (does NOT jump to 12472x28091!)
+    CHECK(proxyDoc.moveActiveContent(80, 40, false));
+    CHECK(proxyDoc.layerCanvasDisplaySize(proxyLayer->id) == QSize(533, 1200));
+    CHECK(proxyDoc.moveActiveContent(-80, -40, false));
+    CHECK(proxyDoc.buildLayerTargetImage(proxyLayer->id).pixelColor(532, 1199).alpha() == 255);
+
+    // Verify PaintingCanvas keeps original 12472x28091 readout while fitting 533x1200 proxy edge-to-edge
+    PaintingCanvas proxyCanvas;
+    proxyCanvas.resize(900, 600);
+    proxyCanvas.setSurface(proxySurf, false);
+    const QSize disp = proxyDoc.layerCanvasDisplaySize(proxyLayer->id);
+    proxyCanvas.setLayerGeometry(disp.width(), disp.height(), QPoint(0, 0));
+    CHECK(proxyCanvas.canvasWidth() == 12472 && proxyCanvas.canvasHeight() == 28091);
+  }
 }
 
 void testCloneStampEngine() {
@@ -824,6 +876,76 @@ void testSpotHealingEngine() {
               << largePatch.dirtyRect.width() << "x" << largePatch.dirtyRect.height() << "px="
               << largeMs << " ms" << std::endl;
   }
+
+  // High-frequency antique silk weave preservation check (regression test against blurry ContentAware smear!)
+  {
+    QImage silk(360, 260, QImage::Format_ARGB32_Premultiplied);
+    for (int y = 0; y < 260; ++y) {
+      auto* row = reinterpret_cast<QRgb*>(silk.scanLine(y));
+      for (int x = 0; x < 360; ++x) {
+        // Strong 3px x 3px warp/weft silk weave pattern (~±30 luma contrast!)
+        const int warp = ((x % 3) == 0) ? 24 : -12;
+        const int weft = ((y % 3) == 0) ? 22 : -11;
+        const int cross = (((x + y) & 1) == 0) ? 8 : -8;
+        const int delta = warp + weft + cross;
+        row[x] = qRgba(
+            std::clamp(168 + delta, 0, 255),
+            std::clamp(138 + delta, 0, 255),
+            std::clamp(88 + delta, 0, 255),
+            255);
+      }
+    }
+    // Paint a bright white diagonal pearl-necklace blemish across the silk
+    {
+      QPainter p(&silk);
+      p.setPen(QPen(QColor(242, 238, 228), 14, Qt::SolidLine, Qt::RoundCap));
+      p.drawLine(QPoint(95, 145), QPoint(265, 115));
+    }
+
+    SpotHealingEngine engine;
+    SpotHealingUiOptions opts;
+    opts.sizePx = 40;
+    opts.hardness = 75;
+    opts.type = SpotHealingType::ContentAware;
+    engine.setOptions(opts);
+    engine.beginStroke(silk, silk, QPointF(110.0, 142.0));
+    engine.continueStroke(QPointF(180.0, 130.0));
+    engine.continueStroke(QPointF(250.0, 118.0));
+    const CloneStrokePatch patch = engine.endStrokeAndHeal();
+    CHECK(patch.isValid());
+
+    // Measure high-frequency gradient energy inside healed stroke vs reference clean silk
+    auto measureGradEnergy = [](const QImage& img, const QRect& box) -> double {
+      double sum = 0.0;
+      int cnt = 0;
+      for (int y = box.top() + 1; y <= box.bottom(); ++y) {
+        for (int x = box.left() + 1; x <= box.right(); ++x) {
+          const int c = qGray(img.pixel(x, y));
+          const int l = qGray(img.pixel(x - 1, y));
+          const int u = qGray(img.pixel(x, y - 1));
+          sum += std::abs(c - l) + std::abs(c - u);
+          ++cnt;
+        }
+      }
+      return (cnt > 0) ? (sum / cnt) : 0.0;
+    };
+
+    const double refEnergy = measureGradEnergy(silk, QRect(120, 30, 120, 40));
+    // Measure strictly along the healed interior strip
+    const QRect interiorLocal(
+        140 - patch.dirtyRect.x(), 120 - patch.dirtyRect.y(), 80, 20);
+    const QRect clampedLocal = interiorLocal.intersected(patch.patchedRegion.rect());
+    CHECK(!clampedLocal.isEmpty());
+    const double healedEnergy = measureGradEnergy(patch.patchedRegion, clampedLocal);
+    const QColor midHealed = patch.patchedRegion.pixelColor(
+        180 - patch.dirtyRect.x(), 130 - patch.dirtyRect.y());
+    std::cout << "[QUALITY] Silk ContentAware texture preservation: healed=" << healedEnergy
+              << " / ref=" << refEnergy << " (" << (healedEnergy / std::max(1e-6, refEnergy) * 100.0)
+              << "%)" << std::endl;
+    // White pearl stripe removed (warm silk tone restored) AND >= 75% high-frequency weave texture preserved!
+    CHECK(midHealed.red() < 225);
+    CHECK(healedEnergy >= refEnergy * 0.75);
+  }
 }
 
 void testColorRangeEngine() {
@@ -1105,6 +1227,12 @@ void testPaintingWorkspaceUiAndImport(
   CHECK(workspace.findChild<QWidget*>(QStringLiteral("paintingInspector")) != nullptr);
   auto* canvas = workspace.findChild<PaintingCanvas*>(QStringLiteral("paintingViewport"));
   CHECK(canvas != nullptr);
+  if (auto* topSection = workspace.findChild<QWidget*>(QStringLiteral("paintingTopSection"))) {
+    topSection->resize(1350, 640);
+    if (topSection->layout()) {
+      topSection->layout()->activate();
+    }
+  }
   CHECK(workspace.findChild<QWidget*>(QStringLiteral("paintingTools")) != nullptr);
   CHECK(workspace.findChild<QWidget*>(QStringLiteral("layerTrackPanel")) != nullptr);
   CHECK(workspace.findChild<QWidget*>(QStringLiteral("colorWheel")) != nullptr);
@@ -1911,6 +2039,519 @@ void testPaintingWorkspaceUiAndImport(
   CHECK(window.menuBar()->isHidden());
 }
 
+bool writeTestTiffRgb8(
+    const QString& path,
+    int width,
+    int height,
+    bool tiled,
+    const QByteArray& iccProfile) {
+#ifdef _WIN32
+  const std::wstring wpath = path.toStdWString();
+  TIFF* tif = TIFFOpenW(wpath.c_str(), "w");
+#else
+  const QByteArray utf8 = path.toUtf8();
+  TIFF* tif = TIFFOpen(utf8.constData(), "w");
+#endif
+  if (!tif) {
+    return false;
+  }
+
+  TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, static_cast<std::uint32_t>(width));
+  TIFFSetField(tif, TIFFTAG_IMAGELENGTH, static_cast<std::uint32_t>(height));
+  TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 3);
+  TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, 8);
+  TIFFSetField(tif, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
+  TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
+  TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
+  TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_NONE);
+  if (!iccProfile.isEmpty()) {
+    TIFFSetField(
+        tif,
+        TIFFTAG_ICCPROFILE,
+        static_cast<std::uint32_t>(iccProfile.size()),
+        iccProfile.constData());
+  }
+
+  auto pixelAt = [](int x, int y, std::uint8_t& r, std::uint8_t& g, std::uint8_t& b) {
+    if (x >= 480 && x < 560 && y >= 480 && y < 560) {
+      // Adobe RGB interior olive-green patch straddling the 512x512 4-tile boundary
+      // (tests full Adobe RGB -> sRGB chromaticity matrix without clipping at R=0)
+      r = 160;
+      g = 200;
+      b = 80;
+    } else if (((x / 128) + (y / 128)) % 2 == 0) {
+      // Antique cinnabar red pigment
+      r = 184;
+      g = 42;
+      b = 32;
+    } else {
+      // Warm silk ochre
+      r = 196;
+      g = 158;
+      b = 96;
+    }
+  };
+
+  bool ok = true;
+  if (tiled) {
+    constexpr std::uint32_t kTw = 256;
+    constexpr std::uint32_t kTh = 256;
+    TIFFSetField(tif, TIFFTAG_TILEWIDTH, kTw);
+    TIFFSetField(tif, TIFFTAG_TILELENGTH, kTh);
+    std::vector<std::uint8_t> tileBuf(static_cast<std::size_t>(kTw) * kTh * 3, 0);
+    for (int ty = 0; ty < height; ty += static_cast<int>(kTh)) {
+      for (int tx = 0; tx < width; tx += static_cast<int>(kTw)) {
+        std::fill(tileBuf.begin(), tileBuf.end(), 0);
+        for (int row = 0; row < static_cast<int>(kTh); ++row) {
+          const int y = ty + row;
+          if (y >= height) {
+            break;
+          }
+          for (int col = 0; col < static_cast<int>(kTw); ++col) {
+            const int x = tx + col;
+            if (x >= width) {
+              break;
+            }
+            const std::size_t idx =
+                (static_cast<std::size_t>(row) * kTw + static_cast<std::size_t>(col)) * 3;
+            pixelAt(x, y, tileBuf[idx], tileBuf[idx + 1], tileBuf[idx + 2]);
+          }
+        }
+        if (TIFFWriteTile(
+                tif, tileBuf.data(), static_cast<std::uint32_t>(tx), static_cast<std::uint32_t>(ty), 0, 0) <
+            0) {
+          ok = false;
+        }
+      }
+    }
+  } else {
+    TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, 64);
+    std::vector<std::uint8_t> rowBuf(static_cast<std::size_t>(width) * 3, 0);
+    for (int y = 0; y < height; ++y) {
+      for (int x = 0; x < width; ++x) {
+        const std::size_t idx = static_cast<std::size_t>(x) * 3;
+        pixelAt(x, y, rowBuf[idx], rowBuf[idx + 1], rowBuf[idx + 2]);
+      }
+      if (TIFFWriteScanline(tif, rowBuf.data(), static_cast<std::uint32_t>(y), 0) < 0) {
+        ok = false;
+      }
+    }
+  }
+
+  TIFFClose(tif);
+  return ok;
+}
+
+void testIccColorManagementAndTiledPyramid() {
+  using namespace xuandu;
+  // 1. Verify LittleCMS 2 Adobe RGB (1998) -> Working sRGB conversion accuracy
+  const QByteArray adobeIcc = makeAdobeRgb1998IccProfile();
+  CHECK(!adobeIcc.isEmpty());
+
+  QImage adobeImg(8, 8, QImage::Format_ARGB32_Premultiplied);
+  adobeImg.fill(Qt::transparent);
+  adobeImg.setPixelColor(0, 0, QColor(160, 200, 80, 255));  // Interior Adobe RGB olive-green
+  adobeImg.setPixelColor(1, 0, QColor(184, 42, 32, 255));   // Antique cinnabar red
+  adobeImg.setPixelColor(2, 0, QColor(100, 100, 100, 255)); // Neutral gray (should stay neutral!)
+
+  const QImage srgbImg = convertImageToWorkingSrgb(adobeImg, adobeIcc);
+  CHECK(!srgbImg.isNull());
+  const QColor convertedGreen = srgbImg.pixelColor(0, 0);
+  const QColor convertedRed = srgbImg.pixelColor(1, 0);
+  const QColor convertedGray = srgbImg.pixelColor(2, 0);
+  // Adobe RGB green primary is much wider than sRGB -> R drops markedly (~160 -> ~140) in sRGB,
+  // while saturated Adobe RGB cinnabar red expands in sRGB (~184 -> ~203)!
+  CHECK(convertedGreen.red() < 148 && convertedGreen.green() >= 198);
+  CHECK(convertedRed.red() > 195);
+  CHECK(std::abs(convertedGray.red() - convertedGray.green()) <= 2);
+  CHECK(std::abs(convertedGray.green() - convertedGray.blue()) <= 2);
+
+  // Empty ICC should be a zero-shift identity pass
+  const QImage identityImg = convertImageToWorkingSrgb(adobeImg, {});
+  CHECK(identityImg.pixelColor(0, 0) == QColor(160, 200, 80, 255));
+
+  // 2. Verify Display 3D LUT (33x33x33 Working sRGB -> Wide-Gamut Adobe RGB Monitor)
+  const DisplayColorLut emptyLut = buildDisplayColorLutFromIcc({});
+  CHECK(!emptyLut.isValid());
+
+  const DisplayColorLut wideMonitorLut = buildDisplayColorLutFromIcc(adobeIcc);
+  CHECK(wideMonitorLut.isValid());
+  CHECK(wideMonitorLut.rgbData.size() ==
+        static_cast<std::size_t>(
+            DisplayColorLut::kGridSize * DisplayColorLut::kGridSize *
+            DisplayColorLut::kGridSize * 3));
+
+  QImage srgbTest(4, 1, QImage::Format_ARGB32_Premultiplied);
+  srgbTest.setPixel(0, 0, qRgba(255, 0, 0, 255));      // Pure sRGB red
+  srgbTest.setPixel(1, 0, qRgba(0, 255, 0, 255));      // Pure sRGB green
+  srgbTest.setPixel(2, 0, qRgba(128, 0, 0, 128));      // 50% premultiplied sRGB red
+  srgbTest.setPixel(3, 0, qRgba(0, 0, 0, 0));          // Fully transparent
+  wideMonitorLut.applyToPremulImage(srgbTest);
+
+  // On a wider-gamut Adobe RGB monitor, pure sRGB red must be toned down so it doesn't oversaturate
+  const QRgb monRed = srgbTest.pixel(0, 0);
+  CHECK(qRed(monRed) < 235);
+  CHECK(qRed(monRed) > 190);
+  CHECK(qAlpha(monRed) == 255);
+  // Premultiplied alpha invariants must remain strictly valid (R,G,B <= A)
+  const QRgb monSemiRed = srgbTest.pixel(2, 0);
+  CHECK(qAlpha(monSemiRed) == 128);
+  CHECK(qRed(monSemiRed) <= qAlpha(monSemiRed));
+  CHECK(qGreen(monSemiRed) <= qAlpha(monSemiRed));
+  CHECK(qBlue(monSemiRed) <= qAlpha(monSemiRed));
+  CHECK(srgbTest.pixel(3, 0) == 0u);
+
+  // 3. Verify Out-of-Core libtiff Tiled & Striped Pyramids with Chinese Unicode paths + ICC
+  QTemporaryDir tempDir;
+  CHECK(tempDir.isValid());
+  const QString tiledPath = tempDir.filePath(QStringLiteral("千手千眼_分块测试.tif"));
+  const QString stripedPath = tempDir.filePath(QStringLiteral("千手千眼_条带测试.tif"));
+  CHECK(writeTestTiffRgb8(tiledPath, 1200, 900, true, adobeIcc));
+  CHECK(writeTestTiffRgb8(stripedPath, 1100, 800, false, adobeIcc));
+
+  int probeW = 0;
+  int probeH = 0;
+  QByteArray probedIcc;
+  CHECK(TiledImagePyramid::probeTiffDimensions(tiledPath, probeW, probeH, &probedIcc));
+  CHECK(probeW == 1200 && probeH == 900);
+  CHECK(probedIcc == adobeIcc);
+
+  QString err;
+  auto tiledPyramid = TiledImagePyramid::openTiff(tiledPath, {}, &err);
+  CHECK(tiledPyramid != nullptr);
+  CHECK(tiledPyramid->width() == 1200 && tiledPyramid->height() == 900);
+  CHECK(!tiledPyramid->iccProfileDescription().isEmpty());
+  CHECK(!tiledPyramid->overviewImage().isNull());
+
+  // Verify 1:1 Level-0 tile decoding + ICC conversion across a 4-tile 512x512 boundary
+  const QImage tile00 = tiledPyramid->getTileSync({0, 0, 0});
+  const QImage tile11 = tiledPyramid->getTileSync({0, 1, 1});
+  CHECK(tile00.width() == kPyramidTileSize && tile00.height() == kPyramidTileSize);
+  CHECK(tile11.width() == kPyramidTileSize && tile11.height() == 900 - kPyramidTileSize);
+  // Pixel (500, 500) is inside the Adobe RGB olive-green (160,200,80) patch -> matches convertImageToWorkingSrgb
+  const QColor tile00Green = tile00.pixelColor(500, 500);
+  CHECK(tile00Green.red() < 148 && tile00Green.green() >= 198);
+  CHECK(std::abs(tile00Green.red() - convertedGreen.red()) <= 1);
+  CHECK(std::abs(tile00Green.green() - convertedGreen.green()) <= 1);
+  CHECK(std::abs(tile00Green.blue() - convertedGreen.blue()) <= 1);
+  // Pixel (520, 520) -> local (8, 8) in tile (1, 1) must match tile00's green seamlessly!
+  const QColor tile11Green = tile11.pixelColor(8, 8);
+  CHECK(tile11Green == tile00Green);
+  // Pixel (10, 10) is cinnabar red (184, 42, 32) in Adobe RGB -> converted sRGB red > 195
+  CHECK(tile00.pixelColor(10, 10).red() > 195);
+
+  // Verify striped TIFF decoding produces exact same ICC-converted pixels
+  auto stripedPyramid = TiledImagePyramid::openTiff(stripedPath, {}, &err);
+  CHECK(stripedPyramid != nullptr);
+  CHECK(stripedPyramid->width() == 1100 && stripedPyramid->height() == 800);
+  const QImage stripedRegion = stripedPyramid->readRegionSync(QRect(490, 490, 40, 40));
+  CHECK(stripedRegion.size() == QSize(40, 40));
+  CHECK(stripedRegion.pixelColor(25, 25) == tile00Green);
+
+  // 4. Verify ImageSurface dual-mode Tiled COW Patch + O(1) Undo immutability
+  auto tiledSurface = ImageSurface::fromTiledPyramid(tiledPyramid, QStringLiteral("tif"));
+  CHECK(tiledSurface != nullptr && tiledSurface->isValid());
+  CHECK(tiledSurface->isTiled());
+  CHECK(!tiledSurface->isProxy());
+  CHECK(tiledSurface->displayWidth() == 1200 && tiledSurface->displayHeight() == 900);
+  CHECK(tiledSurface->originalWidth() == 1200 && tiledSurface->originalHeight() == 900);
+  CHECK(tiledSurface->dirtyTileRevision() == 0);
+
+  QImage cyanPatch(80, 80, QImage::Format_ARGB32_Premultiplied);
+  cyanPatch.fill(QColor(0, 220, 240, 255));
+  auto patchedSurface = tiledSurface->withPatchedRegion(QRect(480, 480, 80, 80), cyanPatch);
+  CHECK(patchedSurface != nullptr && patchedSurface->isValid());
+  CHECK(patchedSurface->isTiled());
+  CHECK(patchedSurface->dirtyTileRevision() > 0);
+  // Patched surface reads cyan across all 4 tiles around (512, 512)
+  const QImage readPatched = patchedSurface->readRegion(QRect(490, 490, 60, 60));
+  CHECK(readPatched.pixelColor(0, 0) == QColor(0, 220, 240, 255));
+  CHECK(readPatched.pixelColor(59, 59) == QColor(0, 220, 240, 255));
+  // Original base surface remains 100% immutable for instant Undo!
+  const QImage readBase = tiledSurface->readRegion(QRect(490, 490, 60, 60));
+  CHECK(readBase.pixelColor(0, 0) == tile00Green);
+  CHECK(readBase.pixelColor(59, 59) == tile00Green);
+
+  // 5. Verify PaintingDocumentModel & PaintingCanvas 158% zoom streaming with tiled surface
+  PaintingDocumentModel doc;
+  ImageLoadResult loadRes;
+  loadRes.sourcePath = tiledPath;
+  loadRes.displayName = QStringLiteral("千手千眼_分块测试");
+  loadRes.surface = tiledSurface;
+  CHECK(doc.appendImageLayers({loadRes}) == 1);
+  CHECK(doc.activeContentBounds() == QRect(0, 0, 1200, 900));
+  CHECK(doc.moveActiveContent(50, -30, false));
+  CHECK(doc.activeContentBounds() == QRect(50, -30, 1200, 900));
+  CHECK(doc.undo());
+  CHECK(doc.activeContentBounds() == QRect(0, 0, 1200, 900));
+
+  PaintingCanvas canvas;
+  canvas.resize(800, 600);
+  canvas.setSurface(tiledSurface, false);
+  CHECK(canvas.canvasWidth() == 1200 && canvas.canvasHeight() == 900);
+  canvas.zoomToActualPixels();
+  canvas.zoomByFactor(1.58);  // 158% zoom matching PS side-by-side comparison!
+  canvas.show();
+  QApplication::processEvents();
+  QThreadPool::globalInstance()->waitForDone(3000);
+  QApplication::processEvents();
+
+  // 6. Verify Out-of-Core Tiled Spot Healing Brush & Clone Stamp (engine + DocumentModel + Canvas)
+  {
+    // Put a stark magenta blemish right across the 512x512 4-tile boundary on the tiled surface
+    QImage blemish(16, 16, QImage::Format_ARGB32_Premultiplied);
+    blemish.fill(QColor(255, 0, 255, 255));
+    auto blemishedSurface = tiledSurface->withPatchedRegion(QRect(504, 504, 16, 16), blemish);
+    CHECK(blemishedSurface != nullptr && blemishedSurface->isTiled());
+    CHECK(blemishedSurface->readRegion(QRect(510, 510, 1, 1)).pixelColor(0, 0) ==
+          QColor(255, 0, 255, 255));
+
+    // 6a. Tiled SpotHealingEngine::beginStrokeTiled with zero full-image allocation
+    SpotHealingEngine tiledHeal;
+    SpotHealingUiOptions healOpts;
+    healOpts.sizePx = 30;
+    healOpts.hardness = 80;
+    healOpts.type = SpotHealingType::ContentAware;
+    tiledHeal.setOptions(healOpts);
+    auto readBlemished = [blemishedSurface](const QRect& r) {
+      return blemishedSurface->readRegion(r);
+    };
+    tiledHeal.beginStrokeTiled(1200, 900, readBlemished, readBlemished, QPointF(512.0, 512.0));
+    tiledHeal.continueStroke(QPointF(514.0, 512.0));
+    const CloneStrokePatch healPatch = tiledHeal.endStrokeAndHeal();
+    CHECK(healPatch.isValid());
+    CHECK(healPatch.dirtyRect.contains(512, 512));
+    auto healedSurface =
+        blemishedSurface->withPatchedRegion(healPatch.dirtyRect, healPatch.patchedRegion);
+    CHECK(healedSurface != nullptr && healedSurface->isTiled());
+    const QColor healedCenter = healedSurface->readRegion(QRect(512, 512, 1, 1)).pixelColor(0, 0);
+    // Magenta blemish (R=255, G=0, B=255) should be healed back toward surrounding olive-green!
+    CHECK(healedCenter.green() > 140);
+    CHECK(healedCenter.blue() < 160);
+
+    // 6b. Tiled SpotHealingEngine with SelectionMask clipping (left half x < 512 stays untouched)
+    auto rightHalfSel = SelectionMask::combineWithPolygon(
+        nullptr,
+        1200,
+        900,
+        {QPointF(512.0, 480.0), QPointF(560.0, 480.0), QPointF(560.0, 560.0), QPointF(512.0, 560.0)},
+        LassoSelectionMode::Replace,
+        false,
+        0);
+    CHECK(rightHalfSel != nullptr && !rightHalfSel->isEmpty());
+    tiledHeal.beginStrokeTiled(
+        1200, 900, readBlemished, readBlemished, QPointF(512.0, 512.0), rightHalfSel);
+    const CloneStrokePatch maskedHealPatch = tiledHeal.endStrokeAndHeal();
+    CHECK(maskedHealPatch.isValid());
+    auto maskedHealed =
+        blemishedSurface->withPatchedRegion(maskedHealPatch.dirtyRect, maskedHealPatch.patchedRegion);
+    // Unselected left half stays exact untouched magenta; selected right half heals toward green
+    CHECK(maskedHealed->readRegion(QRect(508, 512, 1, 1)).pixelColor(0, 0) ==
+          QColor(255, 0, 255, 255));
+    const QColor maskedRightPx = maskedHealed->readRegion(QRect(518, 512, 1, 1)).pixelColor(0, 0);
+    CHECK(maskedRightPx.green() > 40);
+    CHECK(maskedRightPx != QColor(255, 0, 255, 255));
+
+    // 6c. Tiled CloneStampEngine::beginStrokeTiled across 512x512 boundary + DocumentModel Undo
+    const QString tiledLayerId = doc.activeLayer()->id;
+    const QColor srcCinnabar = tiledSurface->readRegion(QRect(40, 40, 1, 1)).pixelColor(0, 0);
+    CHECK(srcCinnabar.red() > 195);
+    CloneStampEngine tiledClone;
+    CloneStampUiOptions cloneOpts;
+    cloneOpts.sizePx = 30;
+    cloneOpts.hardness = 100;
+    cloneOpts.opacity = 100;
+    cloneOpts.flow = 100;
+    tiledClone.setOptions(cloneOpts);
+    tiledClone.setSamplePoint(QPointF(40.0, 40.0));
+    auto readDoc = [&doc](const QRect& r) {
+      return doc.readCompositeRegion(r, CloneSampleMode::CurrentLayer);
+    };
+    const QRect d1 = tiledClone.beginStrokeTiled(1200, 900, readDoc, readDoc, QPointF(510.0, 510.0));
+    CHECK(!d1.isEmpty());
+    const QRect d2 = tiledClone.continueStroke(QPointF(526.0, 510.0));
+    CHECK(!d2.isEmpty());
+    const CloneStrokePatch clonePatch = tiledClone.endStrokePatch();
+    CHECK(clonePatch.isValid());
+    CHECK(doc.commitLayerPatch(tiledLayerId, clonePatch));
+    const std::uint64_t revStrokeA = doc.activeLayer()->surface->dirtyTileRevision();
+    const QColor clonedPx =
+        doc.activeLayer()->surface->readRegion(QRect(514, 510, 1, 1)).pixelColor(0, 0);
+    CHECK(std::abs(clonedPx.red() - srcCinnabar.red()) <= 2);
+    CHECK(std::abs(clonedPx.green() - srcCinnabar.green()) <= 2);
+    CHECK(doc.undo());
+    const QColor undonePx =
+        doc.activeLayer()->surface->readRegion(QRect(514, 510, 1, 1)).pixelColor(0, 0);
+    CHECK(undonePx == tile00Green);
+
+    // Regression check: Undo -> new stroke on another region MUST allocate a strictly new
+    // dirtyTileRevision() so GPU tile cache never collides with the undone branch (no "phantom redo")!
+    QImage branchPatchImg(24, 24, QImage::Format_ARGB32_Premultiplied);
+    branchPatchImg.fill(QColor(20, 180, 240, 255));
+    CloneStrokePatch branchPatch{QRect(200, 200, 24, 24), branchPatchImg};
+    CHECK(doc.commitLayerPatch(tiledLayerId, branchPatch));
+    const std::uint64_t revStrokeB = doc.activeLayer()->surface->dirtyTileRevision();
+    CHECK(revStrokeB != revStrokeA);
+    CHECK(revStrokeB > revStrokeA);
+    // Undone Stroke A region remains original green; new Stroke B region has new cyan pixels!
+    CHECK(doc.activeLayer()->surface->readRegion(QRect(514, 510, 1, 1)).pixelColor(0, 0) ==
+          tile00Green);
+    CHECK(doc.activeLayer()->surface->readRegion(QRect(210, 210, 1, 1)).pixelColor(0, 0) ==
+          QColor(20, 180, 240, 255));
+    CHECK(doc.undo());
+
+    // 6d. End-to-end PaintingCanvas mouse interaction with tiled surface (Spot Healing + Clone Stamp)
+    int committedPatches = 0;
+    CloneStrokePatch lastCanvasPatch;
+    QObject::connect(
+        &canvas,
+        &PaintingCanvas::cloneStrokePatchCommitted,
+        [&](const CloneStrokePatch& p) {
+          ++committedPatches;
+          lastCanvasPatch = p;
+        });
+
+    canvas.setSurface(blemishedSurface, false);
+    canvas.setSpotHealingActive(true);
+    const QPointF centerVp(canvas.width() * 0.5, canvas.height() * 0.5);
+    {
+      QMouseEvent press(
+          QEvent::MouseButtonPress,
+          centerVp,
+          canvas.mapToGlobal(centerVp),
+          Qt::LeftButton,
+          Qt::LeftButton,
+          Qt::NoModifier);
+      QMouseEvent move(
+          QEvent::MouseMove,
+          centerVp + QPointF(4.0, 0.0),
+          canvas.mapToGlobal(centerVp + QPointF(4.0, 0.0)),
+          Qt::NoButton,
+          Qt::LeftButton,
+          Qt::NoModifier);
+      QMouseEvent rel(
+          QEvent::MouseButtonRelease,
+          centerVp + QPointF(4.0, 0.0),
+          canvas.mapToGlobal(centerVp + QPointF(4.0, 0.0)),
+          Qt::LeftButton,
+          Qt::NoButton,
+          Qt::NoModifier);
+      QApplication::sendEvent(&canvas, &press);
+      QApplication::sendEvent(&canvas, &move);
+      QApplication::sendEvent(&canvas, &rel);
+    }
+    CHECK(committedPatches == 1);
+    CHECK(lastCanvasPatch.isValid());
+    canvas.setSpotHealingActive(false);
+
+    canvas.setCloneStampActive(true);
+    {
+      QMouseEvent altPress(
+          QEvent::MouseButtonPress,
+          centerVp - QPointF(40.0, 0.0),
+          canvas.mapToGlobal(centerVp - QPointF(40.0, 0.0)),
+          Qt::LeftButton,
+          Qt::LeftButton,
+          Qt::AltModifier);
+      QApplication::sendEvent(&canvas, &altPress);
+    }
+    CHECK(canvas.cloneSamplePoint().has_value());
+    {
+      QMouseEvent press(
+          QEvent::MouseButtonPress,
+          centerVp,
+          canvas.mapToGlobal(centerVp),
+          Qt::LeftButton,
+          Qt::LeftButton,
+          Qt::NoModifier);
+      QMouseEvent move(
+          QEvent::MouseMove,
+          centerVp + QPointF(8.0, 4.0),
+          canvas.mapToGlobal(centerVp + QPointF(8.0, 4.0)),
+          Qt::NoButton,
+          Qt::LeftButton,
+          Qt::NoModifier);
+      QMouseEvent rel(
+          QEvent::MouseButtonRelease,
+          centerVp + QPointF(8.0, 4.0),
+          canvas.mapToGlobal(centerVp + QPointF(8.0, 4.0)),
+          Qt::LeftButton,
+          Qt::NoButton,
+          Qt::NoModifier);
+      QApplication::sendEvent(&canvas, &press);
+      QApplication::sendEvent(&canvas, &move);
+      QApplication::sendEvent(&canvas, &rel);
+    }
+    CHECK(committedPatches == 2);
+    CHECK(lastCanvasPatch.isValid());
+    canvas.setCloneStampActive(false);
+
+    // 7. Verify TaskProgressRunner: fast anti-flicker, slow modal display, UI loop responsiveness,
+    // and SpotHealingEngine multi-stage progress callback ordering!
+    {
+      // 7a. Fast task (< showDelayMs) runs off-thread without flickering a dialog
+      const std::thread::id uiThreadId = std::this_thread::get_id();
+      std::thread::id workerThreadId;
+      TaskProgressConfig fastCfg;
+      fastCfg.title = QStringLiteral("快速操作");
+      fastCfg.item = QStringLiteral("测试防闪烁");
+      fastCfg.showDelayMs = 200;
+      const bool fastShown = runTaskWithProgress(
+          &canvas, fastCfg, [&](const TaskProgressCallback& report) {
+            workerThreadId = std::this_thread::get_id();
+            report(QStringLiteral("处理完成"), 1.0);
+          });
+      CHECK(!fastShown);
+      CHECK(workerThreadId != uiThreadId);
+
+      // 7b. Slow task (> showDelayMs) shows progress dialog AND keeps UI timer responsive!
+      int uiTimerTicks = 0;
+      QTimer uiHeartbeat;
+      QObject::connect(&uiHeartbeat, &QTimer::timeout, [&]() { ++uiTimerTicks; });
+      uiHeartbeat.start(15);
+
+      TaskProgressConfig slowCfg;
+      slowCfg.title = QStringLiteral("耗时图像处理");
+      slowCfg.item = QStringLiteral("正在测试后台进度弹窗");
+      slowCfg.initialStage = QStringLiteral("初始化...");
+      slowCfg.initialFraction = -1.0;
+      slowCfg.showDelayMs = 25;
+      const bool slowShown = runTaskWithProgress(
+          &canvas, slowCfg, [&](const TaskProgressCallback& report) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(45));
+            report(QStringLiteral("阶段 1：读取瓦片..."), 0.30);
+            std::this_thread::sleep_for(std::chrono::milliseconds(45));
+            report(QStringLiteral("阶段 2：融合结果..."), 0.85);
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            report(QStringLiteral("完成"), 1.0);
+          });
+      uiHeartbeat.stop();
+      CHECK(slowShown);
+      CHECK(uiTimerTicks >= 2);
+
+      // 7c. SpotHealingEngine multi-stage progress callbacks fire in monotonic order
+      std::vector<double> healFractions;
+      std::vector<QString> healStages;
+      tiledHeal.beginStrokeTiled(1200, 900, readBlemished, readBlemished, QPointF(512.0, 512.0));
+      const CloneStrokePatch progPatch =
+          tiledHeal.endStrokeAndHeal([&](const QString& stage, double frac) {
+            healStages.push_back(stage);
+            healFractions.push_back(frac);
+          });
+      CHECK(progPatch.isValid());
+      CHECK(healFractions.size() >= 4);
+      for (std::size_t i = 0; i < healFractions.size(); ++i) {
+        CHECK(!healStages[i].isEmpty());
+        CHECK(healFractions[i] >= 0.0 && healFractions[i] <= 1.0);
+        if (i > 0) {
+          CHECK(healFractions[i] >= healFractions[i - 1]);
+        }
+      }
+    }
+  }
+  canvas.hide();
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1941,6 +2582,7 @@ int main(int argc, char* argv[]) {
   testSpotHealingEngine();
   testColorRangeEngine();
   testViewportResamplerAndConsistency();
+  testIccColorManagementAndTiledPyramid();
   testPaintingWorkspaceUiAndImport(loadedScreenshot, alphaScreenshot, cloneScreenshot);
 
   if (gFailures > 0) {

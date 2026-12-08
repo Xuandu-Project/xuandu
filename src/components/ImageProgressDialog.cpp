@@ -2,9 +2,11 @@
 
 #include <QCloseEvent>
 #include <QFont>
+#include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QProgressBar>
+#include <QShowEvent>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -19,7 +21,7 @@ ImageProgressDialog::ImageProgressDialog(QWidget* parent) : QDialog(parent) {
   setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint);
   setWindowModality(Qt::WindowModal);
   setAttribute(Qt::WA_StyledBackground, true);
-  setFixedWidth(320);
+  setFixedWidth(348);
 
   buildUi();
   applyStyleSheet();
@@ -39,7 +41,8 @@ void ImageProgressDialog::buildUi() {
 
   itemLabel_ = new QLabel(this);
   itemLabel_->setObjectName(QStringLiteral("progressItem"));
-  itemLabel_->setContentsMargins(0, 10, 0, 10);
+  itemLabel_->setContentsMargins(0, 8, 0, 10);
+  itemLabel_->setWordWrap(true);
 
   progressBar_ = new QProgressBar(this);
   progressBar_->setObjectName(QStringLiteral("progressBar"));
@@ -48,15 +51,26 @@ void ImageProgressDialog::buildUi() {
   progressBar_->setTextVisible(false);
   progressBar_->setFixedHeight(10);
 
+  auto* footerRow = new QHBoxLayout();
+  footerRow->setContentsMargins(0, 9, 0, 0);
+  footerRow->setSpacing(8);
+
   stageLabel_ = new QLabel(this);
   stageLabel_->setObjectName(QStringLiteral("progressStage"));
-  stageLabel_->setContentsMargins(0, 8, 0, 0);
   stageLabel_->setWordWrap(true);
+
+  percentLabel_ = new QLabel(this);
+  percentLabel_->setObjectName(QStringLiteral("progressPercent"));
+  percentLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+  percentLabel_->setMinimumWidth(42);
+
+  footerRow->addWidget(stageLabel_, 1);
+  footerRow->addWidget(percentLabel_, 0);
 
   layout->addWidget(titleLabel_);
   layout->addWidget(itemLabel_);
   layout->addWidget(progressBar_);
-  layout->addWidget(stageLabel_);
+  layout->addLayout(footerRow);
 }
 
 void ImageProgressDialog::applyStyleSheet() {
@@ -64,18 +78,23 @@ void ImageProgressDialog::applyStyleSheet() {
       "QDialog#imageProgressDialog {"
       "  background-color: #333333;"
       "  border: 1px solid #626262;"
-      "  border-radius: 5px;"
+      "  border-radius: 6px;"
       "}"
       "QLabel#progressTitle {"
-      "  color: #dddddd;"
+      "  color: #e6e6e6;"
       "}"
       "QLabel#progressItem {"
-      "  color: #dddddd;"
+      "  color: #d0d0d0;"
       "  font-size: 13px;"
       "}"
       "QLabel#progressStage {"
-      "  color: #bbbbbb;"
-      "  font-size: 13px;"
+      "  color: #b8b8b8;"
+      "  font-size: 12px;"
+      "}"
+      "QLabel#progressPercent {"
+      "  color: #cccccc;"
+      "  font-size: 12px;"
+      "  font-weight: 600;"
       "}"
       "QProgressBar#progressBar {"
       "  border: none;"
@@ -84,7 +103,7 @@ void ImageProgressDialog::applyStyleSheet() {
       "}"
       "QProgressBar#progressBar::chunk {"
       "  border-radius: 5px;"
-      "  background-color: #c2c2c2;"
+      "  background-color: #5aa9ff;"
       "}"));
 }
 
@@ -97,6 +116,7 @@ void ImageProgressDialog::setProgress(
     titleLabel_->setText(title);
   }
   if (itemLabel_) {
+    itemLabel_->setVisible(!item.isEmpty());
     itemLabel_->setText(item);
     itemLabel_->setToolTip(item);
   }
@@ -104,9 +124,43 @@ void ImageProgressDialog::setProgress(
     stageLabel_->setText(stage);
   }
   if (progressBar_) {
-    const double clamped = std::clamp(fraction, 0.0, 1.0);
-    progressBar_->setValue(static_cast<int>(std::lround(clamped * 1000.0)));
+    if (fraction < 0.0) {
+      if (progressBar_->minimum() != 0 || progressBar_->maximum() != 0) {
+        progressBar_->setRange(0, 0);
+      }
+      if (percentLabel_) {
+        percentLabel_->setText(QStringLiteral("处理中"));
+      }
+    } else {
+      if (progressBar_->minimum() != 0 || progressBar_->maximum() != 1000) {
+        progressBar_->setRange(0, 1000);
+      }
+      const double clamped = std::clamp(fraction, 0.0, 1.0);
+      progressBar_->setValue(static_cast<int>(std::lround(clamped * 1000.0)));
+      if (percentLabel_) {
+        percentLabel_->setText(
+            QStringLiteral("%1%").arg(static_cast<int>(std::lround(clamped * 100.0))));
+      }
+    }
   }
+}
+
+void ImageProgressDialog::centerOnParent() {
+  QWidget* anchor = parentWidget() ? parentWidget()->window() : nullptr;
+  if (!anchor || !anchor->isVisible()) {
+    return;
+  }
+  adjustSize();
+  const QRect hostRect = anchor->frameGeometry();
+  const QPoint topLeft(
+      hostRect.x() + (hostRect.width() - width()) / 2,
+      hostRect.y() + (hostRect.height() - height()) / 2);
+  move(topLeft);
+}
+
+void ImageProgressDialog::showEvent(QShowEvent* event) {
+  QDialog::showEvent(event);
+  centerOnParent();
 }
 
 void ImageProgressDialog::keyPressEvent(QKeyEvent* event) {
