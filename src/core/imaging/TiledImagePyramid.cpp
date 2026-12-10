@@ -11,11 +11,14 @@
 #include <cmath>
 #include <cstring>
 
+#include "core/config/MemoryBudget.h"
 #include "core/imaging/ViewportResampler.h"
 
 namespace xuandu {
 
 namespace {
+
+std::atomic<std::uint64_t> gNextPyramidId{1};
 
 // Silence libtiff stderr warnings (e.g., proprietary Adobe/Photoshop private tags) cleanly
 void silentTiffWarningHandler(const char* /*module*/, const char* /*fmt*/, va_list /*ap*/) {}
@@ -216,6 +219,7 @@ std::shared_ptr<TiledImagePyramid> TiledImagePyramid::openTiff(
   }
 
   auto pyr = std::shared_ptr<TiledImagePyramid>(new TiledImagePyramid());
+  pyr->pyramidId_ = gNextPyramidId.fetch_add(1, std::memory_order_relaxed);
   pyr->filePath_ = filePath;
   pyr->fileSizeBytes_ = QFileInfo(filePath).size();
   pyr->width_ = static_cast<int>(w);
@@ -398,6 +402,33 @@ std::shared_ptr<TiledImagePyramid> TiledImagePyramid::openTiff(
 
   pyr->overviewImage_ = std::move(overview);
   report(QStringLiteral("瓦片金字塔就绪"), 0.96);
+  return pyr;
+}
+
+std::shared_ptr<TiledImagePyramid> TiledImagePyramid::createDerived(
+    int width,
+    int height,
+    int overviewLevel,
+    QImage overviewImage,
+    Level0TileProducer level0Producer,
+    QString sourceLabel,
+    std::int64_t fileSizeBytes) {
+  if (width <= 0 || height <= 0 || overviewImage.isNull() || !level0Producer) {
+    return nullptr;
+  }
+  if (overviewImage.format() != QImage::Format_ARGB32_Premultiplied) {
+    overviewImage = overviewImage.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+  }
+
+  auto pyr = std::shared_ptr<TiledImagePyramid>(new TiledImagePyramid());
+  pyr->pyramidId_ = gNextPyramidId.fetch_add(1, std::memory_order_relaxed);
+  pyr->width_ = width;
+  pyr->height_ = height;
+  pyr->overviewLevel_ = std::max(0, overviewLevel);
+  pyr->overviewImage_ = std::move(overviewImage);
+  pyr->customLevel0Producer_ = std::move(level0Producer);
+  pyr->filePath_ = std::move(sourceLabel);
+  pyr->fileSizeBytes_ = std::max<std::int64_t>(0, fileSizeBytes);
   return pyr;
 }
 
@@ -814,7 +845,8 @@ void TiledImagePyramid::insertIntoCache(const TileKey& key, const QImage& tile) 
   }
   tileLru_.emplace_front(key, tile);
   tileIndex_[key] = tileLru_.begin();
-  while (tileLru_.size() > kTileRamCacheMaxTiles) {
+  const std::size_t maxRamTiles = std::max<std::size_t>(16, memoryBudget().maxRamPyramidTiles);
+  while (tileLru_.size() > maxRamTiles) {
     const TileKey evictKey = tileLru_.back().first;
     tileIndex_.erase(evictKey);
     tileLru_.pop_back();
@@ -838,7 +870,8 @@ QImage TiledImagePyramid::getTileSync(const TileKey& key) {
 
   QImage tile;
   if (key.level == 0) {
-    tile = decodeLevel0TileFromDisk(key.tx, key.ty);
+    tile = customLevel0Producer_ ? customLevel0Producer_(key.tx, key.ty)
+                                 : decodeLevel0TileFromDisk(key.tx, key.ty);
   } else if (key.level >= overviewLevel_ && !overviewImage_.isNull()) {
     // Slice cleanly from the resident overview image
     const QRect lr = tileRectInLevel(key.level, key.tx, key.ty);

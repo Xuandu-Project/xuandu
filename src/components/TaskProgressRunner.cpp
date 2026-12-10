@@ -14,6 +14,7 @@
 #include <thread>
 
 #include "components/ImageProgressDialog.h"
+#include "core/config/MemoryBudget.h"
 
 namespace xuandu {
 
@@ -87,10 +88,12 @@ bool runTaskWithProgress(
   showTimer.setSingleShot(true);
   if (canShowUi) {
     QObject::connect(&showTimer, &QTimer::timeout, &loop, [&]() { ensureDialogShown(); });
-    if (config.showDelayMs <= 0) {
+    const int effectiveDelayMs =
+        (config.showDelayMs < 0) ? memoryBudget().progressDialogDelayMs : config.showDelayMs;
+    if (effectiveDelayMs <= 0) {
       ensureDialogShown();
     } else {
-      showTimer.start(config.showDelayMs);
+      showTimer.start(effectiveDelayMs);
     }
   }
 

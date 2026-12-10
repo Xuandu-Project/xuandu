@@ -8,7 +8,9 @@
 #include <cmath>
 #include <cstring>
 
+#include "core/imaging/SelectionMask.h"
 #include "core/imaging/ViewportResampler.h"
+#include "core/threading/ParallelFor.h"
 
 namespace xuandu {
 
@@ -152,6 +154,290 @@ std::shared_ptr<const ImageSurface> ImageSurface::fromTiledPyramid(
   }
 
   return surface;
+}
+
+std::shared_ptr<const ImageSurface> ImageSurface::fromMaskedTiledSurface(
+    std::shared_ptr<const ImageSurface> source,
+    std::shared_ptr<const SelectionMask> mask,
+    const QPoint& surfaceOffset,
+    bool invertMask,
+    bool* outAnyAffected) {
+  if (outAnyAffected) {
+    *outAnyAffected = false;
+  }
+  if (!source || !source->isValid() || !source->isTiled() || !source->tiledPyramid() ||
+      !mask || mask->isEmpty()) {
+    return nullptr;
+  }
+
+  auto srcPyramid = source->tiledPyramid();
+  const int w = source->displayWidth();
+  const int h = source->displayHeight();
+  const int ovLevel = srcPyramid->overviewLevel();
+  const int step = 1 << std::min(ovLevel, 16);
+
+  const QImage& srcOverview = source->overviewImage();
+  if (srcOverview.isNull() || w <= 0 || h <= 0) {
+    return nullptr;
+  }
+  const int ovW = srcOverview.width();
+  const int ovH = srcOverview.height();
+
+  const QRect maskBounds = mask->bounds();
+  const QPoint maskOrigin = mask->origin();
+  const QImage maskImg = mask->alphaImage();
+  const int maskW = maskImg.width();
+  const int maskH = maskImg.height();
+  if (maskImg.isNull() || maskW <= 0 || maskH <= 0) {
+    return nullptr;
+  }
+
+  auto scalePremulPixel = [](QRgb px, int factor) noexcept -> QRgb {
+    if (factor <= 0) {
+      return 0;
+    }
+    if (factor >= 255) {
+      return px;
+    }
+    return qRgba(
+        (qRed(px) * factor + 127) / 255,
+        (qGreen(px) * factor + 127) / 255,
+        (qBlue(px) * factor + 127) / 255,
+        (qAlpha(px) * factor + 127) / 255);
+  };
+
+  QImage newOverview(ovW, ovH, QImage::Format_ARGB32_Premultiplied);
+  (void)newOverview.scanLine(0);
+
+  std::atomic<bool> anyAffected{false};
+  std::atomic<bool> sawSubPixelOverlap{false};
+
+  const int origX = maskOrigin.x();
+  const int origY = maskOrigin.y();
+  const int offX = surfaceOffset.x();
+  const int offY = surfaceOffset.y();
+
+  parallelForRange(0, ovH, 16, [&](int yBegin, int yEnd, int /*threadId*/) {
+    bool localAffected = false;
+    bool localSubOverlap = false;
+    for (int oy = yBegin; oy < yEnd; ++oy) {
+      const auto* srcRow = reinterpret_cast<const QRgb*>(srcOverview.constScanLine(oy));
+      auto* dstRow = reinterpret_cast<QRgb*>(newOverview.scanLine(oy));
+
+      const int ly0 = oy * step;
+      const int ly1 = std::min(h, ly0 + step);
+      const int cy0 = ly0 + offY;
+      const int cy1 = ly1 + offY;
+
+      if (cy1 <= maskBounds.top() || cy0 > maskBounds.bottom()) {
+        if (invertMask) {
+          std::memcpy(dstRow, srcRow, static_cast<std::size_t>(ovW) * sizeof(QRgb));
+        } else {
+          std::memset(dstRow, 0, static_cast<std::size_t>(ovW) * sizeof(QRgb));
+        }
+        continue;
+      }
+
+      const int myStart = std::max(cy0, origY) - origY;
+      const int myEnd = std::min(cy1, origY + maskH) - origY;
+      const int cellH = std::max(1, ly1 - ly0);
+
+      for (int ox = 0; ox < ovW; ++ox) {
+        const QRgb px = srcRow[ox];
+        const int lx0 = ox * step;
+        const int lx1 = std::min(w, lx0 + step);
+        const int cx0 = lx0 + offX;
+        const int cx1 = lx1 + offX;
+
+        if (cx1 <= maskBounds.left() || cx0 > maskBounds.right() || myStart >= myEnd) {
+          dstRow[ox] = invertMask ? px : 0;
+          continue;
+        }
+
+        const int mxStart = std::max(cx0, origX) - origX;
+        const int mxEnd = std::min(cx1, origX + maskW) - origX;
+        std::uint64_t sum = 0;
+        if (mxStart < mxEnd) {
+          for (int my = myStart; my < myEnd; ++my) {
+            const std::uint8_t* mRow = maskImg.constScanLine(my);
+            for (int mx = mxStart; mx < mxEnd; ++mx) {
+              sum += mRow[mx];
+            }
+          }
+        }
+
+        const int cellArea = std::max(1, (lx1 - lx0) * cellH);
+        const int avgM = static_cast<int>((sum + static_cast<std::uint64_t>(cellArea / 2)) / cellArea);
+        if (sum > 0 && qAlpha(px) > 0) {
+          localSubOverlap = true;
+        }
+
+        const int factor = invertMask ? (255 - avgM) : avgM;
+        const QRgb outPx = scalePremulPixel(px, factor);
+        dstRow[ox] = outPx;
+        if (!invertMask) {
+          if (qAlpha(outPx) > 0) {
+            localAffected = true;
+          }
+        } else {
+          if (outPx != px) {
+            localAffected = true;
+          }
+        }
+      }
+    }
+    if (localAffected) {
+      anyAffected.store(true, std::memory_order_relaxed);
+    }
+    if (localSubOverlap) {
+      sawSubPixelOverlap.store(true, std::memory_order_relaxed);
+    }
+  });
+
+  bool affected = anyAffected.load(std::memory_order_relaxed);
+  if (!affected && sawSubPixelOverlap.load(std::memory_order_relaxed)) {
+    const QRect layerRect(offX, offY, w, h);
+    const QRect clipped = maskBounds.intersected(layerRect);
+    if (!clipped.isEmpty()) {
+      const QRect localClipped = clipped.translated(-offX, -offY);
+      const int tx0 = localClipped.left() / kPyramidTileSize;
+      const int tx1 = (localClipped.left() + localClipped.width() - 1) / kPyramidTileSize;
+      const int ty0 = localClipped.top() / kPyramidTileSize;
+      const int ty1 = (localClipped.top() + localClipped.height() - 1) / kPyramidTileSize;
+
+      for (int ty = ty0; ty <= ty1 && !affected; ++ty) {
+        for (int tx = tx0; tx <= tx1 && !affected; ++tx) {
+          const QRect tileRect = srcPyramid->tileRectInLevel(0, tx, ty);
+          const QRect overlap = localClipped.intersected(tileRect);
+          if (overlap.isEmpty()) {
+            continue;
+          }
+          const QImage srcTile = source->getTileSync(TileKey{0, tx, ty});
+          if (srcTile.isNull()) {
+            continue;
+          }
+          for (int row = overlap.top() - tileRect.top();
+               row < overlap.top() - tileRect.top() + overlap.height() && !affected;
+               ++row) {
+            const int cy = tileRect.top() + row + offY;
+            const int my = cy - origY;
+            if (my < 0 || my >= maskH) {
+              continue;
+            }
+            const auto* srcRow = reinterpret_cast<const QRgb*>(srcTile.constScanLine(row));
+            const std::uint8_t* mRow = maskImg.constScanLine(my);
+            const int colStart = overlap.left() - tileRect.left();
+            const int colEnd = colStart + overlap.width();
+            for (int col = colStart; col < colEnd; ++col) {
+              const int mx = tileRect.left() + col + offX - origX;
+              if (mx < 0 || mx >= maskW) {
+                continue;
+              }
+              const int rawM = mRow[mx];
+              if (rawM == 0) {
+                continue;
+              }
+              const QRgb px = srcRow[col];
+              const QRgb outPx = scalePremulPixel(px, invertMask ? (255 - rawM) : rawM);
+              if ((!invertMask && qAlpha(outPx) > 0) || (invertMask && outPx != px)) {
+                affected = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (outAnyAffected) {
+    *outAnyAffected = affected;
+  }
+  if (!affected) {
+    return nullptr;
+  }
+
+  auto level0Producer = [source,
+                         mask,
+                         maskBounds,
+                         maskImg,
+                         maskW,
+                         maskH,
+                         origX,
+                         origY,
+                         offX,
+                         offY,
+                         invertMask,
+                         scalePremulPixel](int tx, int ty) -> QImage {
+    auto parentPyramid = source->tiledPyramid();
+    if (!parentPyramid) {
+      return {};
+    }
+    const QRect tileRect = parentPyramid->tileRectInLevel(0, tx, ty);
+    if (tileRect.isEmpty()) {
+      return {};
+    }
+    const QRect tileCanvasRect = tileRect.translated(offX, offY);
+    if (!tileCanvasRect.intersects(maskBounds)) {
+      if (invertMask) {
+        return source->getTileSync(TileKey{0, tx, ty});
+      }
+      QImage emptyTile(tileRect.size(), QImage::Format_ARGB32_Premultiplied);
+      emptyTile.fill(Qt::transparent);
+      return emptyTile;
+    }
+
+    QImage srcTile = source->getTileSync(TileKey{0, tx, ty});
+    if (srcTile.isNull()) {
+      return {};
+    }
+    if (srcTile.format() != QImage::Format_ARGB32_Premultiplied) {
+      srcTile = srcTile.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    }
+
+    const int tw = srcTile.width();
+    const int th = srcTile.height();
+    QImage out(tw, th, QImage::Format_ARGB32_Premultiplied);
+
+    const int baseCanvasX = tileRect.left() + offX;
+    const int baseCanvasY = tileRect.top() + offY;
+
+    for (int row = 0; row < th; ++row) {
+      const auto* srcRow = reinterpret_cast<const QRgb*>(srcTile.constScanLine(row));
+      auto* dstRow = reinterpret_cast<QRgb*>(out.scanLine(row));
+      const int my = (baseCanvasY + row) - origY;
+      if (my < 0 || my >= maskH) {
+        if (invertMask) {
+          std::memcpy(dstRow, srcRow, static_cast<std::size_t>(tw) * sizeof(QRgb));
+        } else {
+          std::memset(dstRow, 0, static_cast<std::size_t>(tw) * sizeof(QRgb));
+        }
+        continue;
+      }
+
+      const std::uint8_t* mRow = maskImg.constScanLine(my);
+      for (int col = 0; col < tw; ++col) {
+        const int mx = (baseCanvasX + col) - origX;
+        const int rawM = (mx >= 0 && mx < maskW) ? static_cast<int>(mRow[mx]) : 0;
+        const int factor = invertMask ? (255 - rawM) : rawM;
+        dstRow[col] = scalePremulPixel(srcRow[col], factor);
+      }
+    }
+    return out;
+  };
+
+  auto derivedPyramid = TiledImagePyramid::createDerived(
+      w,
+      h,
+      ovLevel,
+      std::move(newOverview),
+      std::move(level0Producer),
+      srcPyramid->filePath(),
+      0);
+  if (!derivedPyramid) {
+    return nullptr;
+  }
+  return ImageSurface::fromTiledPyramid(std::move(derivedPyramid), source->format());
 }
 
 QImage ImageSurface::getTileCached(const TileKey& key) const {

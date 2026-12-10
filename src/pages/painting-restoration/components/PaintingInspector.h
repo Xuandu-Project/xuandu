@@ -4,18 +4,17 @@
 #include <QPoint>
 #include <QRect>
 
-#include <array>
 #include <optional>
 
 #include "pages/painting-restoration/PaintingTypes.h"
 
-class QCheckBox;
-class QLabel;
-class QPushButton;
-class QSlider;
-class QWidget;
-
 namespace xuandu {
+
+class CloneStampInspectorCard;
+class LassoInspectorCard;
+class MoveInspectorCard;
+class SelectionTransformInspectorCard;
+class SpotHealingInspectorCard;
 
 class PaintingInspector : public QFrame {
   Q_OBJECT
@@ -74,60 +73,16 @@ class PaintingInspector : public QFrame {
 
  private:
   void buildUi();
-  QWidget* buildMoveCard(QWidget* parent);
-  QWidget* buildCloneStampCard(QWidget* parent);
-  QWidget* buildLassoCard(QWidget* parent);
-  QWidget* buildSelectionTransformCard(QWidget* parent);
-  QWidget* buildSpotHealingCard(QWidget* parent);
-  void applyStyleSheet();
   void updateVisibleCards();
-  void updateLassoModeButtons();
-  void updateSelectionTransformModeButtons();
-  void updateCloneSampleButtons();
-  void updateSpotHealingTypeButtons();
 
   PaintingActiveTool activeTool_ = PaintingActiveTool::None;
-  MoveToolUiOptions moveOptions_;
-  LassoUiOptions lassoOptions_;
-  CloneStampUiOptions cloneOptions_;
-  SpotHealingUiOptions spotHealingOptions_;
-
-  QWidget* moveCard_ = nullptr;
-  QWidget* cloneCard_ = nullptr;
-  QWidget* lassoCard_ = nullptr;
-  QWidget* selectionTransformCard_ = nullptr;
-  QWidget* spotHealingCard_ = nullptr;
   bool selTransformActive_ = false;
-  SelectionTransformMode selTransformMode_ = SelectionTransformMode::Distort;
 
-  QCheckBox* moveTransformCheck_ = nullptr;
-  QLabel* moveStatusBox_ = nullptr;
-  std::array<QPushButton*, 6> moveAlignButtons_ = {};
-
-  QSlider* cloneSizeSlider_ = nullptr;
-  QSlider* cloneHardnessSlider_ = nullptr;
-  QSlider* cloneOpacitySlider_ = nullptr;
-  QSlider* cloneFlowSlider_ = nullptr;
-  QCheckBox* cloneAlignedCheck_ = nullptr;
-  QLabel* cloneStatusBox_ = nullptr;
-  QLabel* cloneNoticeLabel_ = nullptr;
-
-  QSlider* lassoFeatherSlider_ = nullptr;
-  QCheckBox* lassoAntiAliasCheck_ = nullptr;
-  QLabel* lassoStatusBox_ = nullptr;
-  QLabel* lassoNoticeLabel_ = nullptr;
-
-  QSlider* spotSizeSlider_ = nullptr;
-  QSlider* spotHardnessSlider_ = nullptr;
-  QCheckBox* spotSampleAllCheck_ = nullptr;
-
-  QPushButton* colorRangeQuickButton_ = nullptr;
-  QPushButton* transformSelectionQuickButton_ = nullptr;
-  std::array<QPushButton*, 2> selTransformModeButtons_ = {};
-  std::array<QPushButton*, 4> lassoModeButtons_ = {};
-  std::array<QPushButton*, 6> lassoActionButtons_ = {};
-  std::array<QPushButton*, 2> cloneSampleButtons_ = {};
-  std::array<QPushButton*, 3> spotTypeButtons_ = {};
+  SelectionTransformInspectorCard* selectionTransformCard_ = nullptr;
+  MoveInspectorCard* moveCard_ = nullptr;
+  CloneStampInspectorCard* cloneCard_ = nullptr;
+  LassoInspectorCard* lassoCard_ = nullptr;
+  SpotHealingInspectorCard* spotHealingCard_ = nullptr;
 };
 
 }  // namespace xuandu

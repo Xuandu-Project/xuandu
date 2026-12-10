@@ -71,12 +71,26 @@ class TiledImagePyramid : public std::enable_shared_from_this<TiledImagePyramid>
       int& outHeight,
       QByteArray* outIccProfile = nullptr);
 
+  using Level0TileProducer = std::function<QImage(int tx, int ty)>;
+
   // Opens a TIFF/BigTIFF file as an out-of-core pyramid and builds its resident overview image.
   static std::shared_ptr<TiledImagePyramid> openTiff(
       const QString& filePath,
       const TiledProgressCallback& onProgress = {},
       QString* outError = nullptr);
 
+  // Creates a derived out-of-core pyramid backed by a thread-safe custom Level-0 tile producer
+  // and a precomputed resident overview image (e.g., masked/cut layers on ultra-large TIFFs).
+  static std::shared_ptr<TiledImagePyramid> createDerived(
+      int width,
+      int height,
+      int overviewLevel,
+      QImage overviewImage,
+      Level0TileProducer level0Producer,
+      QString sourceLabel = {},
+      std::int64_t fileSizeBytes = 0);
+
+  std::uint64_t pyramidId() const { return pyramidId_; }
   int width() const { return width_; }
   int height() const { return height_; }
   int overviewLevel() const { return overviewLevel_; }
@@ -134,6 +148,7 @@ class TiledImagePyramid : public std::enable_shared_from_this<TiledImagePyramid>
 
   void insertIntoCache(const TileKey& key, const QImage& tile);
 
+  std::uint64_t pyramidId_ = 0;
   QString filePath_;
   QString iccDescription_;
   QByteArray iccProfile_;
@@ -157,6 +172,7 @@ class TiledImagePyramid : public std::enable_shared_from_this<TiledImagePyramid>
 
   std::shared_ptr<const ColorTransform> colorTransform_;
   QImage overviewImage_;
+  Level0TileProducer customLevel0Producer_;
 
   // Thread-safe libtiff handle + small decoded strip/tile band cache (reduces disk I/O 8x on strips)
   mutable QMutex ioMutex_;

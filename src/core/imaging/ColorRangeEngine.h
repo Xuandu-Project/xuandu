@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "pages/painting-restoration/PaintingTypes.h"
+#include "core/imaging/ImagingTypes.h"
 
 namespace xuandu {
 

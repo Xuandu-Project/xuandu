@@ -1,10 +1,10 @@
 {
-  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
-  "name": "xuandu-qt",
-  "version-string": "0.1.0",
-  "description": "玄牍 - 文物修复软件 (Qt 6 / C++20)",
-  "dependencies": [
-    "tiff",
-    "lcms"
-  ]
+    "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+    "name": "xuandu-qt",
+    "version-string": "0.1.0",
+    "description": "云画 - 文物修复软件 (Qt 6 / C++20)",
+    "dependencies": [
+        "tiff",
+        "lcms"
+    ]
 }

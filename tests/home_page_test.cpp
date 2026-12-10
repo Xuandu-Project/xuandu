@@ -32,7 +32,7 @@ void check(bool condition, const char* expr, int line) {
 
 void testAppRoutes() {
   using namespace xuandu;
-  CHECK(appTitle() == QStringLiteral("玄牍"));
+  CHECK(appTitle() == QStringLiteral("云画"));
   CHECK(!isWorkspaceView(AppView::Home));
   CHECK(isWorkspaceView(AppView::BookRestoration));
   CHECK(isWorkspaceView(AppView::PaintingRestoration));
@@ -40,9 +40,9 @@ void testAppRoutes() {
   CHECK(toAppView(WorkspaceId::PaintingRestoration) == AppView::PaintingRestoration);
   CHECK(workspaceLabel(WorkspaceId::BookRestoration) == QStringLiteral("古籍修复"));
   CHECK(workspaceLabel(WorkspaceId::PaintingRestoration) == QStringLiteral("书画修复"));
-  CHECK(viewTitle(AppView::Home) == QStringLiteral("玄牍"));
-  CHECK(viewTitle(AppView::BookRestoration) == QStringLiteral("玄牍 - 古籍修复"));
-  CHECK(viewTitle(AppView::PaintingRestoration) == QStringLiteral("玄牍 - 书画修复"));
+  CHECK(viewTitle(AppView::Home) == QStringLiteral("云画"));
+  CHECK(viewTitle(AppView::BookRestoration) == QStringLiteral("云画 - 古籍修复"));
+  CHECK(viewTitle(AppView::PaintingRestoration) == QStringLiteral("云画 - 书画修复"));
 }
 
 void testHomeLayoutMetrics() {
@@ -123,7 +123,7 @@ void testHomePageAndMainWindow(const QString& screenshotPath) {
 
   // Verify MainWindow chrome transitions (menu bar hidden on Home, visible in workspace)
   MainWindow window;
-  CHECK(window.windowTitle() == QStringLiteral("玄牍"));
+  CHECK(window.windowTitle() == QStringLiteral("云画"));
   CHECK(window.size().width() == kHomeDefaultWidth);
   CHECK(window.size().height() == kHomeDefaultHeight);
   CHECK(window.menuBar()->isHidden());
@@ -136,7 +136,7 @@ void testHomePageAndMainWindow(const QString& screenshotPath) {
 
   window.openWorkspace(WorkspaceId::BookRestoration);
   CHECK(factoryCalls == 1);
-  CHECK(window.windowTitle() == QStringLiteral("玄牍 - 古籍修复"));
+  CHECK(window.windowTitle() == QStringLiteral("云画 - 古籍修复"));
   CHECK(!window.menuBar()->isHidden());
 
   // Re-opening same workspace reuses mounted instance
@@ -144,7 +144,7 @@ void testHomePageAndMainWindow(const QString& screenshotPath) {
   CHECK(factoryCalls == 1);
 
   window.returnToHome();
-  CHECK(window.windowTitle() == QStringLiteral("玄牍"));
+  CHECK(window.windowTitle() == QStringLiteral("云画"));
   CHECK(window.menuBar()->isHidden());
 }
 

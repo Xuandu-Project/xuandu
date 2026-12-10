@@ -1,297 +1,24 @@
 #include "pages/painting-restoration/components/PaintingGpuSurface.h"
 
-#include <QFontMetrics>
 #include <QMetaObject>
 #include <QOpenGLContext>
 #include <QOpenGLShaderProgram>
-#include <QPainter>
-#include <QPainterPath>
-#include <QPen>
 #include <QPointer>
 #include <QSurfaceFormat>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <vector>
 
 #include "app/AppTheme.h"
+#include "core/config/MemoryBudget.h"
+#include "render/CanvasShaders.h"
 
 namespace xuandu {
 
 namespace {
 
 constexpr int kTileApronPx = 4;
-
-const char* kVertexShaderSrc = R"GLSL(
-#version 330 core
-layout(location = 0) in vec2 aPos;
-
-uniform vec2 uViewportSize;
-uniform vec4 uQuadRect;
-uniform vec4 uTexCoordRect;
-uniform vec2 uTileOrigin;
-uniform vec2 uTileSize;
-
-out vec2 vUv;
-out vec2 vImgPos;
-
-void main() {
-  vec2 pos = uQuadRect.xy + aPos * uQuadRect.zw;
-  vec2 ndc;
-  ndc.x = (pos.x / max(uViewportSize.x, 1.0)) * 2.0 - 1.0;
-  ndc.y = 1.0 - (pos.y / max(uViewportSize.y, 1.0)) * 2.0;
-  gl_Position = vec4(ndc, 0.0, 1.0);
-  vUv = mix(uTexCoordRect.xy, uTexCoordRect.zw, aPos);
-  vImgPos = uTileOrigin + aPos * uTileSize;
-}
-)GLSL";
-
-const char* kFragmentShaderSrc = R"GLSL(
-#version 330 core
-in vec2 vUv;
-in vec2 vImgPos;
-
-uniform sampler2D uTex;
-uniform sampler3D uDisplayLut;
-uniform int uUseDisplayLut;
-uniform vec2 uTexSize;
-uniform vec2 uImageSize;
-uniform vec4 uColor;
-uniform float uScale;
-uniform float uDpr;
-uniform int uMode;
-uniform int uUsePixelated;
-uniform int uShowPixelGrid;
-uniform float uMaxLod;
-uniform vec2 uSelOffsetUv;
-uniform vec2 uSelStepUv;
-uniform float uAntsPhase;
-uniform int uSelUseMatrix;
-uniform mat3 uSelInvMatrix;
-uniform vec2 uSelMaskOrigin;
-uniform vec2 uSelMaskSize;
-uniform vec2 uSelStepImg;
-uniform float uSelWSign;
-uniform vec4 uSelSrcBounds;
-
-out vec4 fragColor;
-
-bool sampleSelectionHomography(vec2 imgPos) {
-  vec3 h = uSelInvMatrix * vec3(imgPos, 1.0);
-  if (h.z * uSelWSign <= 1e-5) {
-    return false;
-  }
-  vec2 srcImg = h.xy / h.z;
-  if (srcImg.x < uSelSrcBounds.x || srcImg.y < uSelSrcBounds.y ||
-      srcImg.x > uSelSrcBounds.z || srcImg.y > uSelSrcBounds.w) {
-    return false;
-  }
-  vec2 uv = (srcImg - uSelMaskOrigin) / uSelMaskSize;
-  return (uv.x >= 0.0 && uv.y >= 0.0 && uv.x < 1.0 && uv.y < 1.0) &&
-         (texture(uTex, uv).r >= 0.498);
-}
-
-vec4 sampleCatmullRom9Tap(sampler2D tex, vec2 uv, float lod) {
-  vec2 levelSize = max(vec2(1.0), uTexSize / exp2(lod));
-  vec2 invLevelSize = 1.0 / levelSize;
-
-  vec2 samplePos = uv * levelSize;
-  vec2 texPos1 = floor(samplePos - 0.5) + 0.5;
-  vec2 f = samplePos - texPos1;
-
-  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-  vec2 w3 = f * f * (-0.5 + 0.5 * f);
-
-  vec2 w12 = w1 + w2;
-  vec2 offset12 = w2 / max(w12, vec2(1e-5));
-
-  vec2 tc0 = (texPos1 - 1.0) * invLevelSize;
-  vec2 tc12 = (texPos1 + offset12) * invLevelSize;
-  vec2 tc3 = (texPos1 + 2.0) * invLevelSize;
-
-  vec4 result = vec4(0.0);
-  result += textureLod(tex, vec2(tc0.x,  tc0.y),  lod) * (w0.x  * w0.y);
-  result += textureLod(tex, vec2(tc12.x, tc0.y),  lod) * (w12.x * w0.y);
-  result += textureLod(tex, vec2(tc3.x,  tc0.y),  lod) * (w3.x  * w0.y);
-
-  result += textureLod(tex, vec2(tc0.x,  tc12.y), lod) * (w0.x  * w12.y);
-  result += textureLod(tex, vec2(tc12.x, tc12.y), lod) * (w12.x * w12.y);
-  result += textureLod(tex, vec2(tc3.x,  tc12.y), lod) * (w3.x  * w12.y);
-
-  result += textureLod(tex, vec2(tc0.x,  tc3.y),  lod) * (w0.x  * w3.y);
-  result += textureLod(tex, vec2(tc12.x, tc3.y),  lod) * (w12.x * w3.y);
-  result += textureLod(tex, vec2(tc3.x,  tc3.y),  lod) * (w3.x  * w3.y);
-
-  float a = clamp(result.a, 0.0, 1.0);
-  vec3 rgb = clamp(result.rgb, vec3(0.0), vec3(a));
-  return vec4(rgb, a);
-}
-
-void main() {
-  if (uMode == 0) {
-    fragColor = uColor;
-    return;
-  }
-
-  if (uMode == 1) {
-    float cellPx = max(1.0, 8.0 * uDpr);
-    ivec2 cell = ivec2(floor(gl_FragCoord.xy / cellPx));
-    bool light = ((cell.x + cell.y) & 1) == 0;
-    float v = light ? (53.0 / 255.0) : (37.0 / 255.0);
-    fragColor = vec4(v, v, v, 1.0);
-    return;
-  }
-
-  if (uMode == 3) {
-    float physStep = uScale * uDpr;
-    vec2 fracImg = fract(vImgPos);
-    bool onGridX = (vImgPos.x > 0.5 && vImgPos.x < uImageSize.x - 0.5) && (fracImg.x * physStep < 1.0);
-    bool onGridY = (vImgPos.y > 0.5 && vImgPos.y < uImageSize.y - 0.5) && (fracImg.y * physStep < 1.0);
-    if (onGridX || onGridY) {
-      const float ga = 36.0 / 255.0;
-      fragColor = vec4(ga, ga, ga, ga);
-    } else {
-      fragColor = vec4(0.0);
-    }
-    return;
-  }
-
-  if (uMode == 4) {
-    if (uSelUseMatrix != 0) {
-      bool c = sampleSelectionHomography(vImgPos);
-      if (!c) {
-        discard;
-      }
-      bool l = sampleSelectionHomography(vImgPos - vec2(uSelStepImg.x, 0.0));
-      bool r = sampleSelectionHomography(vImgPos + vec2(uSelStepImg.x, 0.0));
-      bool u = sampleSelectionHomography(vImgPos - vec2(0.0, uSelStepImg.y));
-      bool d = sampleSelectionHomography(vImgPos + vec2(0.0, uSelStepImg.y));
-      if (l && r && u && d) {
-        discard;
-      }
-    } else {
-      vec2 uv = vUv + uSelOffsetUv;
-      bool c = (uv.x >= 0.0 && uv.y >= 0.0 && uv.x < 1.0 && uv.y < 1.0) &&
-               (texture(uTex, uv).r >= 0.498);
-      if (!c) {
-        discard;
-      }
-      vec2 uvL = vec2(uv.x - uSelStepUv.x, uv.y);
-      vec2 uvR = vec2(uv.x + uSelStepUv.x, uv.y);
-      vec2 uvU = vec2(uv.x, uv.y - uSelStepUv.y);
-      vec2 uvD = vec2(uv.x, uv.y + uSelStepUv.y);
-      bool l = (uvL.x >= 0.0 && uvL.y >= 0.0 && uvL.x < 1.0 && uvL.y < 1.0) &&
-               (texture(uTex, uvL).r >= 0.498);
-      bool r = (uvR.x >= 0.0 && uvR.y >= 0.0 && uvR.x < 1.0 && uvR.y < 1.0) &&
-               (texture(uTex, uvR).r >= 0.498);
-      bool u = (uvU.x >= 0.0 && uvU.y >= 0.0 && uvU.x < 1.0 && uvU.y < 1.0) &&
-               (texture(uTex, uvU).r >= 0.498);
-      bool d = (uvD.x >= 0.0 && uvD.y >= 0.0 && uvD.x < 1.0 && uvD.y < 1.0) &&
-               (texture(uTex, uvD).r >= 0.498);
-      if (l && r && u && d) {
-        discard;
-      }
-    }
-    int stripe = int(floor((gl_FragCoord.x + gl_FragCoord.y) / max(1.0, uDpr) + uAntsPhase)) & 7;
-    float v = (stripe < 4) ? 1.0 : 0.0;
-    fragColor = vec4(v, v, v, 1.0);
-    return;
-  }
-
-  vec4 color;
-  if (uUsePixelated != 0) {
-    ivec2 tc = clamp(ivec2(floor(vUv * uTexSize)), ivec2(0), ivec2(uTexSize) - ivec2(1));
-    color = texelFetch(uTex, tc, 0);
-  } else {
-    float texelsPerPhysPx = 1.0 / max(uScale * uDpr, 1e-4);
-    float lod = clamp(log2(max(texelsPerPhysPx, 1.0)) - 0.5, 0.0, uMaxLod);
-    color = sampleCatmullRom9Tap(uTex, vUv, lod);
-  }
-
-  if (uShowPixelGrid != 0) {
-    float physStep = uScale * uDpr;
-    vec2 fracImg = fract(vImgPos);
-    bool onGridX = (vImgPos.x > 0.5 && vImgPos.x < uImageSize.x - 0.5) && (fracImg.x * physStep < 1.0);
-    bool onGridY = (vImgPos.y > 0.5 && vImgPos.y < uImageSize.y - 0.5) && (fracImg.y * physStep < 1.0);
-    if (onGridX || onGridY) {
-      const float ga = 36.0 / 255.0;
-      color = vec4(vec3(ga) + color.rgb * (1.0 - ga), ga + color.a * (1.0 - ga));
-    }
-  }
-
-  // Optional Working sRGB -> System Monitor ICC 3D LUT (matches Photoshop Display Color Management)
-  if (uUseDisplayLut != 0 && color.a > 1e-4) {
-    vec3 straight = clamp(color.rgb / color.a, 0.0, 1.0);
-    vec3 lutCoord = straight * (32.0 / 33.0) + (0.5 / 33.0);
-    vec3 mapped = texture(uDisplayLut, lutCoord).rgb;
-    color.rgb = mapped * color.a;
-  }
-
-  fragColor = color;
-}
-)GLSL";
-
-QPointF mapImgToLocal(
-    const QPointF& imgPos,
-    const ArtboardRect& artboard,
-    int imageWidth,
-    int imageHeight) {
-  if (imageWidth <= 0 || imageHeight <= 0) {
-    return {};
-  }
-  return {
-      artboard.x + (imgPos.x() / imageWidth) * artboard.width,
-      artboard.y + (imgPos.y() / imageHeight) * artboard.height,
-  };
-}
-
-void drawSourceCrosshair(QPainter& painter, const QPointF& center) {
-  constexpr qreal kArm = 6.5;
-  QPen casingPen(QColor(0, 0, 0, 195), 2.6, Qt::SolidLine, Qt::RoundCap);
-  QPen innerPen(QColor(255, 255, 255, 240), 1.2, Qt::SolidLine, Qt::RoundCap);
-
-  painter.setBrush(Qt::NoBrush);
-  painter.setPen(casingPen);
-  painter.drawLine(QPointF(center.x() - kArm, center.y()), QPointF(center.x() + kArm, center.y()));
-  painter.drawLine(QPointF(center.x(), center.y() - kArm), QPointF(center.x(), center.y() + kArm));
-
-  painter.setPen(innerPen);
-  painter.drawLine(QPointF(center.x() - kArm, center.y()), QPointF(center.x() + kArm, center.y()));
-  painter.drawLine(QPointF(center.x(), center.y() - kArm), QPointF(center.x(), center.y() + kArm));
-}
-
-void drawAltTargetCursor(QPainter& painter, const QPointF& center, qreal brushRadiusScreen) {
-  const qreal r = std::clamp<qreal>(brushRadiusScreen, 8.0, 13.0);
-  const qreal tickOut = r + 4.5;
-  const qreal tickIn = r * 0.45;
-
-  QPen casingPen(QColor(0, 0, 0, 200), 2.8, Qt::SolidLine, Qt::RoundCap);
-  QPen ringPen(QColor(0x7b, 0xc2, 0xff), 1.4, Qt::SolidLine, Qt::RoundCap);
-
-  auto strokeTarget = [&](const QPen& pen) {
-    painter.setPen(pen);
-    painter.setBrush(Qt::NoBrush);
-    painter.drawEllipse(center, r, r);
-    painter.drawLine(
-        QPointF(center.x() - tickOut, center.y()), QPointF(center.x() - tickIn, center.y()));
-    painter.drawLine(
-        QPointF(center.x() + tickIn, center.y()), QPointF(center.x() + tickOut, center.y()));
-    painter.drawLine(
-        QPointF(center.x(), center.y() - tickOut), QPointF(center.x(), center.y() - tickIn));
-    painter.drawLine(
-        QPointF(center.x(), center.y() + tickIn), QPointF(center.x(), center.y() + tickOut));
-  };
-
-  strokeTarget(casingPen);
-  strokeTarget(ringPen);
-
-  painter.setPen(QPen(Qt::black, 0.8));
-  painter.setBrush(Qt::white);
-  painter.drawEllipse(center, 1.4, 1.4);
-}
 
 QImage ensurePremultipliedArgb32(const QImage& image) {
   if (image.isNull() || image.format() == QImage::Format_ARGB32_Premultiplied) {
@@ -334,6 +61,8 @@ void PaintingGpuSurface::setSurface(std::shared_ptr<const ImageSurface> surface)
   pendingLiveStrokeImage_ = {};
   liveStrokeNeedsUpload_ = true;
   activeNeedsFullUpload_ = true;
+  lastStreamLevel_ = -1;
+  lastStreamTileRange_ = QRect();
   update();
 }
 
@@ -362,6 +91,8 @@ void PaintingGpuSurface::adoptCommittedSurface(std::shared_ptr<const ImageSurfac
   pendingLiveStrokeImage_ = {};
   liveStrokeNeedsUpload_ = true;
   activeNeedsFullUpload_ = true;
+  lastStreamLevel_ = -1;
+  lastStreamTileRange_ = QRect();
   update();
 }
 
@@ -377,6 +108,8 @@ void PaintingGpuSurface::setBlankCanvas(int width, int height) {
   pendingLiveStrokeImage_ = {};
   liveStrokeNeedsUpload_ = true;
   activeNeedsFullUpload_ = true;
+  lastStreamLevel_ = -1;
+  lastStreamTileRange_ = QRect();
   update();
 }
 
@@ -524,530 +257,6 @@ void PaintingGpuSurface::setViewState(
   }
 }
 
-void PaintingGpuSurface::drawCloneShowOverlay(
-    QPainter& painter,
-    const ArtboardRect& artboard,
-    double zoomScale,
-    int /*imageWidth*/,
-    int /*imageHeight*/,
-    const CanvasOverlayState& overlay) {
-  if (!overlay.cloneStampActive || !overlay.cursorInside || overlay.spaceOrPanning ||
-      overlay.altHeld || overlay.strokeActive || !overlay.previewSourceImg.has_value() ||
-      overlay.cloneSourceImage.isNull()) {
-    return;
-  }
-
-  const double brushRadiusImg = overlay.brushSizePx * 0.5;
-  const double brushRadiusScreen = brushRadiusImg * zoomScale;
-  if (brushRadiusScreen < 3.0) {
-    return;
-  }
-
-  painter.save();
-  const QRectF artRect(artboard.x, artboard.y, artboard.width, artboard.height);
-  painter.setClipRect(artRect);
-
-  QPainterPath clipCircle;
-  clipCircle.addEllipse(overlay.cursorPos, brushRadiusScreen, brushRadiusScreen);
-  painter.setClipPath(clipCircle, Qt::IntersectClip);
-  painter.setOpacity(0.62);
-  painter.setRenderHint(QPainter::SmoothPixmapTransform, zoomScale < kPixelatedZoomThreshold);
-
-  const QRectF destCircleRect(
-      overlay.cursorPos.x() - brushRadiusScreen,
-      overlay.cursorPos.y() - brushRadiusScreen,
-      brushRadiusScreen * 2.0,
-      brushRadiusScreen * 2.0);
-  const QRectF srcCircleRect(
-      overlay.previewSourceImg->x() - overlay.cloneSourceOriginImg.x() - brushRadiusImg,
-      overlay.previewSourceImg->y() - overlay.cloneSourceOriginImg.y() - brushRadiusImg,
-      brushRadiusImg * 2.0,
-      brushRadiusImg * 2.0);
-  painter.drawImage(destCircleRect, overlay.cloneSourceImage, srcCircleRect);
-  painter.restore();
-}
-
-void PaintingGpuSurface::drawCloneCursorAndCrosshair(
-    QPainter& painter,
-    const ArtboardRect& artboard,
-    double zoomScale,
-    int imageWidth,
-    int imageHeight,
-    const CanvasOverlayState& overlay) {
-  if (!overlay.cloneStampActive || overlay.spaceOrPanning) {
-    return;
-  }
-
-  painter.save();
-  painter.setRenderHint(QPainter::Antialiasing, true);
-  const qreal brushRadiusScreen = overlay.brushSizePx * 0.5 * zoomScale;
-
-  if (overlay.cursorInside) {
-    if (overlay.altHeld) {
-      drawAltTargetCursor(painter, overlay.cursorPos, brushRadiusScreen);
-    } else {
-      if (overlay.previewSourceImg.has_value()) {
-        drawSourceCrosshair(
-            painter, mapImgToLocal(*overlay.previewSourceImg, artboard, imageWidth, imageHeight));
-      }
-
-      const qreal ringR = std::max<qreal>(3.0, brushRadiusScreen);
-      painter.setBrush(Qt::NoBrush);
-      painter.setPen(QPen(QColor(0, 0, 0, 195), 2.2));
-      painter.drawEllipse(overlay.cursorPos, ringR, ringR);
-      painter.setPen(QPen(QColor(255, 255, 255, 235), 1.1));
-      painter.drawEllipse(overlay.cursorPos, ringR, ringR);
-
-      if (ringR >= 10.0) {
-        painter.setPen(QPen(Qt::black, 0.7));
-        painter.setBrush(Qt::white);
-        painter.drawEllipse(overlay.cursorPos, 1.2, 1.2);
-      }
-    }
-  } else if (overlay.samplePointImg.has_value()) {
-    drawSourceCrosshair(
-        painter, mapImgToLocal(*overlay.samplePointImg, artboard, imageWidth, imageHeight));
-  }
-
-  painter.restore();
-}
-
-void PaintingGpuSurface::drawSelectionAndLassoOverlay(
-    QPainter& painter,
-    const ArtboardRect& artboard,
-    int imageWidth,
-    int imageHeight,
-    const CanvasOverlayState& overlay) {
-  if (imageWidth <= 0 || imageHeight <= 0 || artboard.width <= 0.0 || artboard.height <= 0.0) {
-    return;
-  }
-
-  const double scaleX = artboard.width / imageWidth;
-  const double scaleY = artboard.height / imageHeight;
-
-  // 1. Live freehand Lasso polyline + subtle closing preview line while dragging
-  if (overlay.lassoDrawing && overlay.lassoLivePoints.size() >= 2) {
-    painter.save();
-    painter.setRenderHint(QPainter::Antialiasing, true);
-
-    QPolygonF liveVp;
-    liveVp.reserve(static_cast<int>(overlay.lassoLivePoints.size()));
-    for (const QPointF& pt : overlay.lassoLivePoints) {
-      liveVp.append(QPointF(artboard.x + pt.x() * scaleX, artboard.y + pt.y() * scaleY));
-    }
-
-    // Subtle preview line closing back to the starting point
-    if (liveVp.size() >= 3) {
-      QPen closeDark(QColor(0, 0, 0, 120), 1.6, Qt::DotLine);
-      closeDark.setCosmetic(true);
-      QPen closeLight(QColor(255, 255, 255, 165), 1.0, Qt::DotLine);
-      closeLight.setCosmetic(true);
-      painter.setPen(closeDark);
-      painter.drawLine(liveVp.last(), liveVp.first());
-      painter.setPen(closeLight);
-      painter.drawLine(liveVp.last(), liveVp.first());
-    }
-
-    QPen trailCasing(QColor(0, 0, 0, 215), 2.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-    trailCasing.setCosmetic(true);
-    QPen trailInner(QColor(255, 255, 255, 245), 1.1, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-    trailInner.setCosmetic(true);
-    painter.setBrush(Qt::NoBrush);
-    painter.setPen(trailCasing);
-    painter.drawPolyline(liveVp);
-    painter.setPen(trailInner);
-    painter.drawPolyline(liveVp);
-    painter.restore();
-  }
-
-  // 3. Photoshop-style Lasso crosshair & mode badge (+, -, x, or move-selection icon)
-  if (overlay.lassoActive && overlay.cursorInside && !overlay.spaceOrPanning) {
-    painter.save();
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    const QPointF c = overlay.cursorPos;
-
-    // Crisp precision crosshair
-    constexpr qreal kGap = 2.5;
-    constexpr qreal kArm = 8.0;
-    auto drawCross = [&](const QPen& pen) {
-      painter.setPen(pen);
-      painter.drawLine(QPointF(c.x() - kArm, c.y()), QPointF(c.x() - kGap, c.y()));
-      painter.drawLine(QPointF(c.x() + kGap, c.y()), QPointF(c.x() + kArm, c.y()));
-      painter.drawLine(QPointF(c.x(), c.y() - kArm), QPointF(c.x(), c.y() - kGap));
-      painter.drawLine(QPointF(c.x(), c.y() + kGap), QPointF(c.x(), c.y() + kArm));
-    };
-    drawCross(QPen(QColor(0, 0, 0, 200), 2.6, Qt::SolidLine, Qt::RoundCap));
-    drawCross(QPen(QColor(255, 255, 255, 240), 1.2, Qt::SolidLine, Qt::RoundCap));
-
-    // Mode badge at bottom-right of cursor
-    const QPointF b(c.x() + 9.0, c.y() + 9.0);
-    const bool showMoveBadge =
-        overlay.lassoMoving ||
-        (overlay.effectiveLassoMode == LassoSelectionMode::Replace &&
-         overlay.lassoHoverInsideSelection && !overlay.lassoDrawing);
-
-    auto strokeBadge = [&](auto drawFn) {
-      painter.setPen(QPen(QColor(0, 0, 0, 210), 2.4, Qt::SolidLine, Qt::RoundCap));
-      drawFn();
-      painter.setPen(QPen(QColor(255, 255, 255, 245), 1.2, Qt::SolidLine, Qt::RoundCap));
-      drawFn();
-    };
-
-    if (showMoveBadge) {
-      // Tiny dashed selection rectangle badge indicating "Move Selection Marquee"
-      painter.setBrush(Qt::NoBrush);
-      painter.setPen(QPen(QColor(0, 0, 0, 210), 2.2));
-      painter.drawRect(QRectF(b.x() - 3.5, b.y() - 3.5, 7.0, 7.0));
-      QPen dashBadge(QColor(255, 255, 255, 245), 1.0, Qt::DotLine);
-      painter.setPen(dashBadge);
-      painter.drawRect(QRectF(b.x() - 3.5, b.y() - 3.5, 7.0, 7.0));
-    } else if (overlay.effectiveLassoMode == LassoSelectionMode::Add) {
-      strokeBadge([&]() {
-        painter.drawLine(QPointF(b.x() - 3.5, b.y()), QPointF(b.x() + 3.5, b.y()));
-        painter.drawLine(QPointF(b.x(), b.y() - 3.5), QPointF(b.x(), b.y() + 3.5));
-      });
-    } else if (overlay.effectiveLassoMode == LassoSelectionMode::Subtract) {
-      strokeBadge([&]() {
-        painter.drawLine(QPointF(b.x() - 3.5, b.y()), QPointF(b.x() + 3.5, b.y()));
-      });
-    } else if (overlay.effectiveLassoMode == LassoSelectionMode::Intersect) {
-      strokeBadge([&]() {
-        painter.drawLine(QPointF(b.x() - 3.0, b.y() - 3.0), QPointF(b.x() + 3.0, b.y() + 3.0));
-        painter.drawLine(QPointF(b.x() + 3.0, b.y() - 3.0), QPointF(b.x() - 3.0, b.y() + 3.0));
-      });
-    }
-
-    painter.restore();
-  }
-}
-
-void PaintingGpuSurface::drawSpotHealingOverlay(
-    QPainter& painter,
-    const ArtboardRect& artboard,
-    double zoomScale,
-    int imageWidth,
-    int imageHeight,
-    const CanvasOverlayState& overlay) {
-  if (!overlay.spotHealingActive || overlay.spaceOrPanning || imageWidth <= 0 || imageHeight <= 0 ||
-      artboard.width <= 0.0 || artboard.height <= 0.0) {
-    return;
-  }
-
-  const double scaleX = artboard.width / imageWidth;
-  const double scaleY = artboard.height / imageHeight;
-  const qreal brushDiameterScreen = std::max<qreal>(2.0, overlay.spotBrushSizePx * zoomScale);
-
-  // 1. Live Photoshop dark translucent stroke mask while dragging
-  if (overlay.spotHealingDrawing && !overlay.spotStrokePoints.empty()) {
-    painter.save();
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    painter.setClipRect(QRectF(artboard.x, artboard.y, artboard.width, artboard.height));
-
-    const QColor maskColor(24, 24, 24, 165);
-    if (overlay.spotStrokePoints.size() == 1) {
-      const QPointF p(
-          artboard.x + overlay.spotStrokePoints[0].x() * scaleX,
-          artboard.y + overlay.spotStrokePoints[0].y() * scaleY);
-      painter.setPen(Qt::NoPen);
-      painter.setBrush(maskColor);
-      painter.drawEllipse(p, brushDiameterScreen * 0.5, brushDiameterScreen * 0.5);
-    } else {
-      QPainterPath strokePath;
-      strokePath.moveTo(
-          artboard.x + overlay.spotStrokePoints[0].x() * scaleX,
-          artboard.y + overlay.spotStrokePoints[0].y() * scaleY);
-      for (std::size_t i = 1; i < overlay.spotStrokePoints.size(); ++i) {
-        strokePath.lineTo(
-            artboard.x + overlay.spotStrokePoints[i].x() * scaleX,
-            artboard.y + overlay.spotStrokePoints[i].y() * scaleY);
-      }
-      QPen maskPen(maskColor, brushDiameterScreen, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
-      painter.setPen(maskPen);
-      painter.setBrush(Qt::NoBrush);
-      painter.drawPath(strokePath);
-    }
-    painter.restore();
-  }
-
-  // 2. Dual-contrast Photoshop brush outline ring at cursor
-  if (overlay.cursorInside) {
-    painter.save();
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    const qreal ringR = std::max<qreal>(3.0, brushDiameterScreen * 0.5);
-    painter.setBrush(Qt::NoBrush);
-    painter.setPen(QPen(QColor(0, 0, 0, 195), 2.2));
-    painter.drawEllipse(overlay.cursorPos, ringR, ringR);
-    painter.setPen(QPen(QColor(255, 255, 255, 235), 1.1));
-    painter.drawEllipse(overlay.cursorPos, ringR, ringR);
-
-    if (ringR >= 10.0) {
-      painter.setPen(QPen(Qt::black, 0.7));
-      painter.setBrush(Qt::white);
-      painter.drawEllipse(overlay.cursorPos, 1.2, 1.2);
-    }
-    painter.restore();
-  }
-}
-
-void PaintingGpuSurface::drawColorRangeOverlay(
-    QPainter& painter,
-    const ArtboardRect& artboard,
-    const CanvasOverlayState& overlay) {
-  if (!overlay.colorRangePreviewImage.isNull() && artboard.width > 0.0 && artboard.height > 0.0) {
-    painter.save();
-    const QRectF artRect(artboard.x, artboard.y, artboard.width, artboard.height);
-    painter.setClipRect(artRect);
-    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-    painter.drawImage(artRect, overlay.colorRangePreviewImage);
-    painter.restore();
-  }
-
-  if (overlay.colorRangeSamplingActive && overlay.cursorInside && !overlay.spaceOrPanning) {
-    painter.save();
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    const QPointF c = overlay.cursorPos;
-
-    // Eyedropper precision target ring + crosshair
-    painter.setBrush(Qt::NoBrush);
-    painter.setPen(QPen(QColor(0, 0, 0, 210), 2.4));
-    painter.drawEllipse(c, 5.5, 5.5);
-    painter.setPen(QPen(QColor(0x7b, 0xc2, 0xff), 1.3));
-    painter.drawEllipse(c, 5.5, 5.5);
-    painter.setPen(QPen(Qt::black, 0.8));
-    painter.setBrush(Qt::white);
-    painter.drawEllipse(c, 1.3, 1.3);
-
-    // + / - badge when in Add or Subtract eyedropper mode
-    if (overlay.effectiveEyedropperMode != ColorRangeEyedropperMode::Sample) {
-      const QPointF b(c.x() + 9.5, c.y() + 9.5);
-      auto strokeBadge = [&](auto drawFn) {
-        painter.setPen(QPen(QColor(0, 0, 0, 210), 2.4, Qt::SolidLine, Qt::RoundCap));
-        drawFn();
-        painter.setPen(QPen(QColor(255, 255, 255, 245), 1.2, Qt::SolidLine, Qt::RoundCap));
-        drawFn();
-      };
-      if (overlay.effectiveEyedropperMode == ColorRangeEyedropperMode::Add) {
-        strokeBadge([&]() {
-          painter.drawLine(QPointF(b.x() - 3.5, b.y()), QPointF(b.x() + 3.5, b.y()));
-          painter.drawLine(QPointF(b.x(), b.y() - 3.5), QPointF(b.x(), b.y() + 3.5));
-        });
-      } else {
-        strokeBadge([&]() {
-          painter.drawLine(QPointF(b.x() - 3.5, b.y()), QPointF(b.x() + 3.5, b.y()));
-        });
-      }
-    }
-    painter.restore();
-  }
-}
-
-void PaintingGpuSurface::drawMoveOverlay(
-    QPainter& painter,
-    const ArtboardRect& artboard,
-    double zoomScale,
-    int imageWidth,
-    int imageHeight,
-    const CanvasOverlayState& overlay) {
-  if (imageWidth <= 0 || imageHeight <= 0 || artboard.width <= 0.0 || artboard.height <= 0.0) {
-    return;
-  }
-
-  const double scaleX = artboard.width / imageWidth;
-  const double scaleY = artboard.height / imageHeight;
-  const QRectF artRect(artboard.x, artboard.y, artboard.width, artboard.height);
-
-  // 1. Live floating pixels (selected pixels being moved or Alt+Drag layer copy)
-  if (!overlay.moveFloatingImage.isNull() && !overlay.moveFloatingRectImg.isEmpty()) {
-    painter.save();
-    painter.setClipRect(artRect);
-    painter.setRenderHint(QPainter::SmoothPixmapTransform, zoomScale < kPixelatedZoomThreshold);
-    const QRectF dstRect(
-        artboard.x + (overlay.moveFloatingRectImg.x() + overlay.moveDragOffsetImg.x()) * scaleX,
-        artboard.y + (overlay.moveFloatingRectImg.y() + overlay.moveDragOffsetImg.y()) * scaleY,
-        overlay.moveFloatingRectImg.width() * scaleX,
-        overlay.moveFloatingRectImg.height() * scaleY);
-    painter.drawImage(dstRect, overlay.moveFloatingImage);
-    painter.restore();
-  }
-
-  if (!overlay.moveActive) {
-    return;
-  }
-
-  // 2. Photoshop-style Transform Bounding Box & 8 handles
-  if (overlay.showTransformControls && !overlay.moveContentBoundsImg.isEmpty()) {
-    painter.save();
-    painter.setRenderHint(QPainter::Antialiasing, false);
-    const QRectF boxVp(
-        artboard.x + (overlay.moveContentBoundsImg.x() + overlay.moveDragOffsetImg.x()) * scaleX,
-        artboard.y + (overlay.moveContentBoundsImg.y() + overlay.moveDragOffsetImg.y()) * scaleY,
-        overlay.moveContentBoundsImg.width() * scaleX,
-        overlay.moveContentBoundsImg.height() * scaleY);
-
-    QPen boxPen(QColor(0x4b, 0xa3, 0xff), 1.0);
-    boxPen.setCosmetic(true);
-    painter.setPen(boxPen);
-    painter.setBrush(Qt::NoBrush);
-    painter.drawRect(boxVp);
-
-    // 8 crisp 6x6 corner & edge handles
-    constexpr qreal kHalf = 3.0;
-    const std::array<QPointF, 8> handles = {{
-        boxVp.topLeft(),
-        QPointF(boxVp.center().x(), boxVp.top()),
-        boxVp.topRight(),
-        QPointF(boxVp.right(), boxVp.center().y()),
-        boxVp.bottomRight(),
-        QPointF(boxVp.center().x(), boxVp.bottom()),
-        boxVp.bottomLeft(),
-        QPointF(boxVp.left(), boxVp.center().y()),
-    }};
-    painter.setBrush(Qt::white);
-    for (const QPointF& h : handles) {
-      painter.drawRect(QRectF(h.x() - kHalf, h.y() - kHalf, kHalf * 2.0, kHalf * 2.0));
-    }
-    painter.restore();
-  }
-
-  // 3. Smart-guide style ΔX / ΔY HUD readout near cursor during active drag
-  if (overlay.moveDragging) {
-    const int dx = static_cast<int>(std::lround(overlay.moveDragOffsetImg.x()));
-    const int dy = static_cast<int>(std::lround(overlay.moveDragOffsetImg.y()));
-    QString text = QStringLiteral("ΔX: %1%2 px  ΔY: %3%4 px")
-                       .arg(dx >= 0 ? QStringLiteral("+") : QString{})
-                       .arg(dx)
-                       .arg(dy >= 0 ? QStringLiteral("+") : QString{})
-                       .arg(dy);
-    if (overlay.moveDuplicateDrag) {
-      text = QStringLiteral("复制  ") + text;
-    }
-
-    painter.save();
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    QFont font = painter.font();
-    font.setPixelSize(11);
-    painter.setFont(font);
-    const QFontMetrics fm(font);
-    const QSize textSize = fm.size(Qt::TextSingleLine, text);
-    const QRectF pill(
-        overlay.cursorPos.x() + 14.0,
-        overlay.cursorPos.y() + 14.0,
-        textSize.width() + 12.0,
-        textSize.height() + 8.0);
-    painter.setPen(QPen(QColor(0x5a, 0xa9, 0xff), 1.0));
-    painter.setBrush(QColor(25, 29, 34, 228));
-    painter.drawRoundedRect(pill, 3.0, 3.0);
-    painter.setPen(QColor(238, 244, 252));
-    painter.drawText(pill, Qt::AlignCenter, text);
-    painter.restore();
-  }
-}
-
-void PaintingGpuSurface::drawSelectionTransformOverlay(
-    QPainter& painter,
-    const ArtboardRect& artboard,
-    int imageWidth,
-    int imageHeight,
-    const CanvasOverlayState& overlay) {
-  if (!overlay.selTransformActive || imageWidth <= 0 || imageHeight <= 0 ||
-      artboard.width <= 0.0 || artboard.height <= 0.0) {
-    return;
-  }
-
-  std::array<QPointF, 4> cornersVp;
-  for (std::size_t i = 0; i < 4; ++i) {
-    cornersVp[i] = mapImgToLocal(overlay.selTransformQuadImg[i], artboard, imageWidth, imageHeight);
-  }
-  const std::array<QPointF, 8> handlesVp = {
-      cornersVp[0],
-      cornersVp[1],
-      cornersVp[2],
-      cornersVp[3],
-      (cornersVp[0] + cornersVp[1]) * 0.5,
-      (cornersVp[1] + cornersVp[2]) * 0.5,
-      (cornersVp[2] + cornersVp[3]) * 0.5,
-      (cornersVp[3] + cornersVp[0]) * 0.5,
-  };
-  const QPointF pivotVp =
-      mapImgToLocal(overlay.selTransformPivotImg, artboard, imageWidth, imageHeight);
-
-  painter.save();
-  painter.setRenderHint(QPainter::Antialiasing, true);
-
-  // 1. Subtle Photoshop-style perspective diagonals in Distort mode or during drag
-  if (overlay.selTransformMode == SelectionTransformMode::Distort || overlay.selTransformDragging) {
-    QPen diagPen(QColor(0x5a, 0xa9, 0xff, 96), 1.0, Qt::DashLine);
-    painter.setPen(diagPen);
-    painter.drawLine(cornersVp[0], cornersVp[2]);
-    painter.drawLine(cornersVp[1], cornersVp[3]);
-  }
-
-  // 2. Crisp dual-contrast quad border (visible on both light Xuan paper and dark ink)
-  QPolygonF quadPoly;
-  quadPoly.reserve(4);
-  for (const QPointF& pt : cornersVp) {
-    quadPoly.push_back(pt);
-  }
-  painter.setBrush(Qt::NoBrush);
-  painter.setPen(QPen(QColor(0, 0, 0, 145), 2.4));
-  painter.drawPolygon(quadPoly);
-  painter.setPen(QPen(QColor(0x4a, 0xa3, 0xff), 1.25));
-  painter.drawPolygon(quadPoly);
-
-  // 3. Center reference pivot crosshair (projective center of transformed quad)
-  {
-    constexpr qreal kPivotR = 4.5;
-    painter.setPen(QPen(QColor(0, 0, 0, 175), 2.2));
-    painter.setBrush(Qt::NoBrush);
-    painter.drawEllipse(pivotVp, kPivotR, kPivotR);
-    painter.drawLine(QPointF(pivotVp.x() - 7.0, pivotVp.y()), QPointF(pivotVp.x() + 7.0, pivotVp.y()));
-    painter.drawLine(QPointF(pivotVp.x(), pivotVp.y() - 7.0), QPointF(pivotVp.x(), pivotVp.y() + 7.0));
-
-    painter.setPen(QPen(QColor(0x74, 0xbd, 0xff), 1.1));
-    painter.drawEllipse(pivotVp, kPivotR, kPivotR);
-    painter.drawLine(QPointF(pivotVp.x() - 7.0, pivotVp.y()), QPointF(pivotVp.x() + 7.0, pivotVp.y()));
-    painter.drawLine(QPointF(pivotVp.x(), pivotVp.y() - 7.0), QPointF(pivotVp.x(), pivotVp.y() + 7.0));
-  }
-
-  // 4. Eight crisp square Photoshop transform handles (4 corners + 4 edge midpoints)
-  for (int i = 0; i < 8; ++i) {
-    const bool isActive = (overlay.selTransformActiveHandle == i);
-    const bool isHover = (overlay.selTransformHoverHandle == i);
-    const qreal half = (isActive || isHover) ? 4.5 : 3.5;
-    const QRectF hRect(
-        handlesVp[static_cast<std::size_t>(i)].x() - half,
-        handlesVp[static_cast<std::size_t>(i)].y() - half,
-        half * 2.0,
-        half * 2.0);
-    painter.setPen(QPen(isActive ? QColor(0x16, 0x5c, 0xb8) : QColor(0x28, 0x74, 0xd1), 1.3));
-    painter.setBrush(isActive ? QColor(0x7b, 0xc2, 0xff)
-                              : (isHover ? QColor(0xd8, 0xec, 0xff) : Qt::white));
-    painter.drawRect(hRect);
-  }
-
-  // 5. Live compact Photoshop HUD pill while dragging
-  if (overlay.selTransformDragging && !overlay.selTransformHudText.isEmpty() &&
-      overlay.cursorInside) {
-    QFont font(QString::fromLatin1(theme::kFontUi));
-    font.setPixelSize(11);
-    painter.setFont(font);
-    const QFontMetrics fm(font);
-    const QSize textSize = fm.size(Qt::TextSingleLine, overlay.selTransformHudText);
-    const QRectF pill(
-        overlay.cursorPos.x() + 14.0,
-        overlay.cursorPos.y() + 14.0,
-        textSize.width() + 12.0,
-        textSize.height() + 8.0);
-    painter.setPen(QPen(QColor(0x5a, 0xa9, 0xff), 1.0));
-    painter.setBrush(QColor(25, 29, 34, 228));
-    painter.drawRoundedRect(pill, 3.0, 3.0);
-    painter.setPen(QColor(238, 244, 252));
-    painter.drawText(pill, Qt::AlignCenter, overlay.selTransformHudText);
-  }
-
-  painter.restore();
-}
-
 void PaintingGpuSurface::initializeGL() {
   if (!initializeOpenGLFunctions()) {
     glFailed_ = true;
@@ -1068,8 +277,8 @@ void PaintingGpuSurface::initializeGL() {
   maxTextureSize_ = std::max(2048, static_cast<int>(maxTex));
 
   shader_ = std::make_unique<QOpenGLShaderProgram>();
-  if (!shader_->addShaderFromSourceCode(QOpenGLShader::Vertex, kVertexShaderSrc) ||
-      !shader_->addShaderFromSourceCode(QOpenGLShader::Fragment, kFragmentShaderSrc) ||
+  if (!shader_->addShaderFromSourceCode(QOpenGLShader::Vertex, shaders::kVertexShaderSrc) ||
+      !shader_->addShaderFromSourceCode(QOpenGLShader::Fragment, shaders::kFragmentShaderSrc) ||
       !shader_->link()) {
     shader_.reset();
     glFailed_ = true;
@@ -1703,7 +912,8 @@ bool PaintingGpuSurface::drawTiledSurfaceStreamed(double dpr, const QPointF& off
       maxRows - 1);
 
   const QRect tileRange(tx0, ty0, tx1 - tx0 + 1, ty1 - ty0 + 1);
-  if (desiredLevel != lastStreamLevel_ || tileRange != lastStreamTileRange_) {
+  if (desiredLevel != lastStreamLevel_ || tileRange != lastStreamTileRange_ ||
+      pyramid->activeRequestGeneration() != tileRequestGeneration_) {
     lastStreamLevel_ = desiredLevel;
     lastStreamTileRange_ = tileRange;
     ++tileRequestGeneration_;
@@ -1733,7 +943,7 @@ bool PaintingGpuSurface::drawTiledSurfaceStreamed(double dpr, const QPointF& off
   const std::uint64_t dirtyRev = pendingSurface_->dirtyTileRevision();
   const DirtyTileMap* dirtyMap = pendingSurface_->dirtyTiles();
   int uploadsThisFrame = 0;
-  constexpr int kMaxUploadsPerFrame = 24;
+  const int kMaxUploadsPerFrame = memoryBudget().maxGpuTileUploadsPerFrame;
   bool anyMissingTile = false;
 
   std::vector<std::pair<QRect, StreamedGpuTileEntry>> readyToDraw;
@@ -1744,7 +954,8 @@ bool PaintingGpuSurface::drawTiledSurfaceStreamed(double dpr, const QPointF& off
     const TileKey tKey{desiredLevel, req.tx, req.ty};
     const bool tileIsDirty = (dirtyMap != nullptr && dirtyMap->contains(tKey));
     const std::uint64_t tileDirtyRev = tileIsDirty ? dirtyRev : 0ULL;
-    const StreamedGpuTileKey gpuKey{pyramid.get(), tileDirtyRev, desiredLevel, req.tx, req.ty};
+    const StreamedGpuTileKey gpuKey{
+        pyramid->pyramidId(), tileDirtyRev, desiredLevel, req.tx, req.ty};
     auto it = streamedTileMap_.find(gpuKey);
     if (it != streamedTileMap_.end()) {
       streamedTileLru_.splice(streamedTileLru_.begin(), streamedTileLru_, it->second);
@@ -1783,7 +994,7 @@ bool PaintingGpuSurface::drawTiledSurfaceStreamed(double dpr, const QPointF& off
         StreamedGpuTileEntry entry{texId, uploadImg.width(), uploadImg.height()};
         streamedTileLru_.emplace_front(gpuKey, entry);
         streamedTileMap_[gpuKey] = streamedTileLru_.begin();
-        while (streamedTileLru_.size() > kMaxStreamedGpuTiles) {
+        while (streamedTileLru_.size() > memoryBudget().maxGpuStreamedTiles) {
           const auto& victim = streamedTileLru_.back();
           if (victim.second.textureId != 0) {
             glDeleteTextures(1, &victim.second.textureId);

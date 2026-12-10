@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "core/imaging/CloneStampEngine.h"
-#include "pages/painting-restoration/PaintingTypes.h"
+#include "core/imaging/ImagingTypes.h"
 
 namespace xuandu {
 

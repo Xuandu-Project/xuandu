@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QImage>
+#include <QPoint>
 #include <QRect>
 #include <QSize>
 #include <QString>
@@ -12,6 +13,8 @@
 #include "core/imaging/TiledImagePyramid.h"
 
 namespace xuandu {
+
+class SelectionMask;
 
 // Native in-memory display pixel budget before switching to Out-of-Core TiledImagePyramid
 // (for TIFF/BigTIFF) or stream-scaled proxy (for non-TIFF formats).
@@ -47,6 +50,17 @@ class ImageSurface {
   static std::shared_ptr<const ImageSurface> fromTiledPyramid(
       std::shared_ptr<TiledImagePyramid> pyramid,
       QString format = QStringLiteral("tif"));
+
+  // Creates an out-of-core derived tiled ImageSurface by applying `mask` (in canvas coordinates)
+  // to a tiled `source` located at `surfaceOffset` in canvas space.
+  // - invertMask == false: extracts selected pixels (Layer via Copy / Cut extracted layer)
+  // - invertMask == true:  erases selected pixels (Layer via Cut source / Clear Selected Pixels)
+  static std::shared_ptr<const ImageSurface> fromMaskedTiledSurface(
+      std::shared_ptr<const ImageSurface> source,
+      std::shared_ptr<const SelectionMask> mask,
+      const QPoint& surfaceOffset,
+      bool invertMask,
+      bool* outAnyAffected = nullptr);
 
   // Fast incremental update: applies `patchedRegion` into `dirtyRect` and updates ONLY the
   // affected sub-rectangle of every mipmap level (or sparse COW 512x512 tiles when tiled!).

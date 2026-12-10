@@ -70,6 +70,11 @@ struct PaintingDocumentSnapshot {
   FloatingSelectionState floatingSelection;
 };
 
+struct HistoryEntry {
+  QString label;
+  PaintingDocumentSnapshot snapshot;
+};
+
 // Pure Photoshop-style naming helpers
 QString makeSequentialName(const QString& prefix, const std::unordered_set<QString>& existingNames);
 QString makeDuplicateName(const QString& originalName, const std::unordered_set<QString>& existingNames);
@@ -94,6 +99,8 @@ class PaintingDocumentModel {
   bool canDuplicateSelection() const;
   bool canUndo() const { return !undoStack_.empty(); }
   bool canRedo() const { return !redoStack_.empty(); }
+  QString undoLabel() const { return undoStack_.empty() ? QString{} : undoStack_.back().label; }
+  QString redoLabel() const { return redoStack_.empty() ? QString{} : redoStack_.back().label; }
 
   const PaintingLayerRecord* activeLayer() const;
   const PaintingLayerRecord* findLayerById(const QString& layerId) const;
@@ -161,7 +168,7 @@ class PaintingDocumentModel {
   std::vector<TrackGroupUiItem> toTrackGroupUiItems() const;
 
  private:
-  void commitState(PaintingDocumentSnapshot nextState);
+  void commitState(PaintingDocumentSnapshot nextState, const QString& label = {});
   std::unordered_set<QString> collectLayerNames(const PaintingDocumentSnapshot& state) const;
   std::unordered_set<QString> collectGroupNames(const PaintingDocumentSnapshot& state) const;
   std::vector<QString> orderedLayerIds(const PaintingDocumentSnapshot& state) const;
@@ -172,8 +179,8 @@ class PaintingDocumentModel {
   std::size_t findGroupIndex(const PaintingDocumentSnapshot& state, const QString& groupId) const;
 
   PaintingDocumentSnapshot present_;
-  std::vector<PaintingDocumentSnapshot> undoStack_;
-  std::vector<PaintingDocumentSnapshot> redoStack_;
+  std::vector<HistoryEntry> undoStack_;
+  std::vector<HistoryEntry> redoStack_;
 };
 
 }  // namespace xuandu

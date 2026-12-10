@@ -22,68 +22,12 @@
 #include "core/imaging/TiledImagePyramid.h"
 #include "pages/painting-restoration/PaintingTypes.h"
 #include "pages/painting-restoration/ViewportCamera.h"
+#include "render/CanvasOverlayRenderer.h"
 
 class QOpenGLShaderProgram;
 class QPainter;
 
 namespace xuandu {
-
-struct CanvasOverlayState {
-  bool cloneStampActive = false;
-  bool showUnderlay = false;
-  bool altHeld = false;
-  bool cursorInside = false;
-  bool spaceOrPanning = false;
-  bool strokeActive = false;
-  double brushSizePx = 40.0;
-  QPointF cursorPos;  // Local to the drawing surface
-  std::optional<QPointF> samplePointImg;
-  std::optional<QPointF> previewSourceImg;
-  QImage cloneSourceImage;
-  QPoint cloneSourceOriginImg;
-
-  // Photoshop Lasso & Marching Ants overlay state
-  std::shared_ptr<const SelectionMask> selectionMask;
-  QPointF selectionDragOffsetImg;
-  double marchingAntsPhase = 0.0;
-  bool lassoActive = false;
-  bool lassoDrawing = false;
-  bool lassoMoving = false;
-  bool lassoHoverInsideSelection = false;
-  LassoSelectionMode effectiveLassoMode = LassoSelectionMode::Replace;
-  std::vector<QPointF> lassoLivePoints;
-
-  // Photoshop Spot Healing Brush overlay state
-  bool spotHealingActive = false;
-  bool spotHealingDrawing = false;
-  double spotBrushSizePx = 40.0;
-  std::vector<QPointF> spotStrokePoints;
-
-  // Photoshop Color Range live preview & main-canvas eyedropper overlay
-  bool colorRangeSamplingActive = false;
-  ColorRangeEyedropperMode effectiveEyedropperMode = ColorRangeEyedropperMode::Sample;
-  QImage colorRangePreviewImage;
-
-  // Photoshop Move Tool overlay state (floating selection/copy, transform box, delta HUD)
-  bool moveActive = false;
-  bool moveDragging = false;
-  bool moveDuplicateDrag = false;
-  bool showTransformControls = true;
-  QRect moveContentBoundsImg;
-  QPointF moveDragOffsetImg;
-  QRect moveFloatingRectImg;
-  QImage moveFloatingImage;
-
-  // Photoshop Transform Selection (Free Transform / Distort) overlay state
-  bool selTransformActive = false;
-  SelectionTransformMode selTransformMode = SelectionTransformMode::Distort;
-  std::array<QPointF, 4> selTransformQuadImg = {};
-  QPointF selTransformPivotImg;
-  int selTransformHoverHandle = -1;
-  int selTransformActiveHandle = -1;
-  bool selTransformDragging = false;
-  QString selTransformHudText;
-};
 
 class PaintingGpuSurface : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
   Q_OBJECT
@@ -126,53 +70,6 @@ class PaintingGpuSurface : public QOpenGLWidget, protected QOpenGLFunctions_3_3_
       bool showUnderlay,
       bool strokeActive);
 
-  // Shared Photoshop-style Clone Stamp Show Overlay, brush ring, crosshair & Alt target renderer.
-  // Used by both GPU (PaintingGpuSurface) and CPU fallback (PaintingCanvas) for identical visuals.
-  static void drawCloneShowOverlay(
-      QPainter& painter,
-      const ArtboardRect& artboard,
-      double zoomScale,
-      int imageWidth,
-      int imageHeight,
-      const CanvasOverlayState& overlay);
-  static void drawCloneCursorAndCrosshair(
-      QPainter& painter,
-      const ArtboardRect& artboard,
-      double zoomScale,
-      int imageWidth,
-      int imageHeight,
-      const CanvasOverlayState& overlay);
-  static void drawSelectionAndLassoOverlay(
-      QPainter& painter,
-      const ArtboardRect& artboard,
-      int imageWidth,
-      int imageHeight,
-      const CanvasOverlayState& overlay);
-  static void drawSpotHealingOverlay(
-      QPainter& painter,
-      const ArtboardRect& artboard,
-      double zoomScale,
-      int imageWidth,
-      int imageHeight,
-      const CanvasOverlayState& overlay);
-  static void drawColorRangeOverlay(
-      QPainter& painter,
-      const ArtboardRect& artboard,
-      const CanvasOverlayState& overlay);
-  static void drawMoveOverlay(
-      QPainter& painter,
-      const ArtboardRect& artboard,
-      double zoomScale,
-      int imageWidth,
-      int imageHeight,
-      const CanvasOverlayState& overlay);
-  static void drawSelectionTransformOverlay(
-      QPainter& painter,
-      const ArtboardRect& artboard,
-      int imageWidth,
-      int imageHeight,
-      const CanvasOverlayState& overlay);
-
  signals:
   void gpuInitFailed();
 
@@ -201,21 +98,21 @@ class PaintingGpuSurface : public QOpenGLWidget, protected QOpenGLFunctions_3_3_
   };
 
   struct StreamedGpuTileKey {
-    const TiledImagePyramid* pyramid = nullptr;
+    std::uint64_t pyramidId = 0;
     std::uint64_t dirtyRev = 0;
     int level = 0;
     int tx = 0;
     int ty = 0;
 
     bool operator==(const StreamedGpuTileKey& o) const noexcept {
-      return pyramid == o.pyramid && dirtyRev == o.dirtyRev && level == o.level && tx == o.tx &&
-             ty == o.ty;
+      return pyramidId == o.pyramidId && dirtyRev == o.dirtyRev && level == o.level &&
+             tx == o.tx && ty == o.ty;
     }
   };
 
   struct StreamedGpuTileKeyHash {
     std::size_t operator()(const StreamedGpuTileKey& k) const noexcept {
-      const std::uint64_t a = reinterpret_cast<std::uintptr_t>(k.pyramid);
+      const std::uint64_t a = k.pyramidId;
       const std::uint64_t b = k.dirtyRev;
       const std::uint64_t c = (static_cast<std::uint64_t>(k.level) << 40) ^
                               (static_cast<std::uint64_t>(k.tx) << 20) ^

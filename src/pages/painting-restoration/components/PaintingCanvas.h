@@ -5,10 +5,12 @@
 #include <QImage>
 #include <QPoint>
 #include <QPointF>
+#include <QRect>
+#include <QRectF>
 #include <QStringList>
-#include <QTransform>
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -16,15 +18,15 @@
 #include "core/imaging/CloneStampEngine.h"
 #include "core/imaging/ImageSurface.h"
 #include "core/imaging/SelectionMask.h"
-#include "core/imaging/SpotHealingEngine.h"
 #include "pages/painting-restoration/PaintingTypes.h"
 #include "pages/painting-restoration/ViewportCamera.h"
+#include "pages/painting-restoration/tools/ICanvasTool.h"
+#include "render/CanvasOverlayRenderer.h"
 
 class QContextMenuEvent;
 class QDragEnterEvent;
 class QDropEvent;
 class QEnterEvent;
-class QEvent;
 class QFocusEvent;
 class QKeyEvent;
 class QLabel;
@@ -34,28 +36,34 @@ class QResizeEvent;
 class QScrollBar;
 class QTimer;
 class QWheelEvent;
-class QWidget;
 
 namespace xuandu {
 
+class CloneStampTool;
+class ColorRangeTool;
+class LassoTool;
+class MoveTool;
 class PaintingGpuSurface;
-struct CanvasOverlayState;
+class SelectionTransformTool;
+class SpotHealingTool;
 
-class PaintingCanvas : public QFrame {
+class PaintingCanvas : public QFrame, private ICanvasToolHost {
   Q_OBJECT
 
  public:
   explicit PaintingCanvas(QWidget* parent = nullptr);
+  ~PaintingCanvas() override;
 
   void setSurface(std::shared_ptr<const ImageSurface> surface, bool preserveCamera = false);
-  void setLayerGeometry(int canvasWidth, int canvasHeight, const QPoint& layerOffset);
+  void setLayerGeometry(int canvasW, int canvasH, const QPoint& layerOffset);
   void setCommittedFloatingSelection(QImage floatingPixels, const QRect& floatingRectImg);
-  void setBlankCanvas(int width, int height, bool preserveCamera = false);
+  void setBlankCanvas(int blankWidth, int blankHeight, bool preserveCamera = false);
   void clearCanvas();
-  std::shared_ptr<const ImageSurface> surface() const { return surface_; }
+  std::shared_ptr<const ImageSurface> surface() const override { return surface_; }
+
+  const ViewportCamera& camera() const { return camera_; }
   int canvasWidth() const;
   int canvasHeight() const;
-  const ViewportCamera& camera() const { return camera_; }
   bool isUsingGpuBackend() const { return gpuSurface_ != nullptr; }
   bool isHorizontalScrollBarVisible() const { return hScrollBarVisible_; }
   bool isVerticalScrollBarVisible() const { return vScrollBarVisible_; }
@@ -68,20 +76,20 @@ class PaintingCanvas : public QFrame {
   void setCloneSources(QImage sampleSource, QImage underlayImage);
   void setCloneSourceReader(PixelRegionReader reader);
   void clearCloneSample();
-  std::optional<QPointF> cloneSamplePoint() const { return cloneEngine_.samplePoint(); }
+  std::optional<QPointF> cloneSamplePoint() const;
 
   // Lasso & pixel selection controls
   void setLassoActive(bool active);
   void setLassoOptions(const LassoUiOptions& options);
   void setSelectionMask(std::shared_ptr<const SelectionMask> selectionMask);
-  std::shared_ptr<const SelectionMask> selectionMask() const { return selectionMask_; }
+  std::shared_ptr<const SelectionMask> selectionMask() const override { return selectionMask_; }
 
   // Photoshop Transform Selection (Free Transform / Distort) controls
   void beginSelectionTransform(SelectionTransformMode mode);
   void setSelectionTransformMode(SelectionTransformMode mode);
-  bool isSelectionTransformActive() const { return selTransformActive_; }
-  SelectionTransformMode selectionTransformMode() const { return selTransformMode_; }
-  std::array<QPointF, 4> selectionTransformQuad() const { return selTransformQuadImg_; }
+  bool isSelectionTransformActive() const;
+  SelectionTransformMode selectionTransformMode() const;
+  std::array<QPointF, 4> selectionTransformQuad() const;
   void flipSelectionTransformHorizontal();
   void flipSelectionTransformVertical();
   void rotateSelectionTransform90(bool clockwise);
@@ -99,7 +107,9 @@ class PaintingCanvas : public QFrame {
   void setMoveContentBounds(const QRect& bounds);
 
   // Color Range live eyedropper & preview overlay controls
-  void setColorRangeSampling(bool active, ColorRangeEyedropperMode mode = ColorRangeEyedropperMode::Sample);
+  void setColorRangeSampling(
+      bool active,
+      ColorRangeEyedropperMode mode = ColorRangeEyedropperMode::Sample);
   void setColorRangePreviewImage(QImage previewImage);
 
   void fitToScreen();
@@ -144,6 +154,71 @@ class PaintingCanvas : public QFrame {
  private:
   class CursorOverlayWidget;
 
+  // ICanvasToolHost implementation
+  QWidget* canvasWidget() override { return this; }
+  PaintingGpuSurface* gpuSurface() const override { return gpuSurface_; }
+  bool hasContent() const override;
+  int displayWidth() const override;
+  int displayHeight() const override;
+  double zoomScale() const override { return camera_.scale; }
+  QPointF viewportToImage(const QPointF& vpPos, const ArtboardRect& artboard) const override;
+  QPoint layerOffset() const override { return layerOffset_; }
+  const QImage& committedFloatingImage() const override { return committedFloatingImage_; }
+  const QRect& committedFloatingRectImg() const override { return committedFloatingRectImg_; }
+  const QImage& cloneSourceImage() const override { return cloneSourceImage_; }
+  const QImage& underlayImage() const override { return underlayImage_; }
+  bool altHeld() const override { return altHeld_; }
+  bool shiftHeld() const override { return shiftHeld_; }
+  bool ctrlHeld() const override { return ctrlHeld_; }
+  bool spaceOrPanning() const override { return spaceHeld_ || panning_; }
+  bool cursorInside() const override { return cursorInside_; }
+  QPointF cursorPos() const override { return cursorPos_; }
+  QPointF selectionDragOffsetImg() const override { return selectionDragOffsetImg_; }
+  void setSelectionDragOffsetImg(const QPointF& offset) override { selectionDragOffsetImg_ = offset; }
+  QImage buildCurrentTargetBaseImage() const override;
+  PixelRegionReader makeTargetRegionReader() const override;
+  PixelRegionReader makeEffectiveSourceRegionReader() const override;
+  void setCommittingStrokePatch(bool committing) override { committingStrokePatch_ = committing; }
+  void setCpuPendingCommitOverlay(const QRect& rect, const QImage& image) override;
+  void updateViewportCacheForDirtyImageRect(const QRect& dirtyImgRect) override;
+  void invalidateCpuAntsCache() override;
+  void syncRenderView(bool interactiveMotion = false) override;
+  void syncCursorOverlayOnly() override;
+  void updateCursorShape() override;
+  void requestCanvasRepaint() override { update(); }
+
+  void emitCloneSamplePointChanged(std::optional<QPoint> samplePoint) override {
+    emit cloneSamplePointChanged(samplePoint);
+  }
+  void emitCloneNoticeChanged(const QString& notice) override { emit cloneNoticeChanged(notice); }
+  void emitCloneStrokePatchCommitted(const CloneStrokePatch& patch) override {
+    emit cloneStrokePatchCommitted(patch);
+  }
+  void emitLassoPolygonCompleted(
+      const std::vector<QPointF>& imagePoints,
+      LassoSelectionMode effectiveMode) override {
+    emit lassoPolygonCompleted(imagePoints, effectiveMode);
+  }
+  void emitSelectionTranslateRequested(int dx, int dy) override {
+    emit selectionTranslateRequested(dx, dy);
+  }
+  void emitSelectionDeselectRequested() override { emit selectionDeselectRequested(); }
+  void emitSelectionTransformCommitted(const std::array<QPointF, 4>& destQuad) override {
+    emit selectionTransformCommitted(destQuad);
+  }
+  void emitSelectionTransformCancelled() override { emit selectionTransformCancelled(); }
+  void emitSelectionTransformModeChanged(SelectionTransformMode mode) override {
+    emit selectionTransformModeChanged(mode);
+  }
+  void emitColorRangeSampled(
+      const QPointF& imagePoint,
+      ColorRangeEyedropperMode effectiveMode) override {
+    emit colorRangeSampled(imagePoint, effectiveMode);
+  }
+  void emitMoveContentCommitted(int dx, int dy, bool duplicate) override {
+    emit moveContentCommitted(dx, dy, duplicate);
+  }
+
   void buildUi();
   void initRenderBackend();
   void fallbackToCpuBackend();
@@ -154,36 +229,16 @@ class PaintingCanvas : public QFrame {
   void syncScrollBarsFromCamera();
   void handleHorizontalScroll(int value);
   void handleVerticalScroll(int value);
-  void updateCursorShape();
-  void syncRenderView(bool interactiveMotion = false);
-  void syncCursorOverlayOnly();
-  void finishActiveStrokeAndCommit();
-  void cancelActiveLassoInteraction();
-  void cancelActiveMoveInteraction();
-  void recomputeSelectionTransformHomography();
-  int hitTestSelectionTransform(const QPointF& vpPos, const ArtboardRect& artboard) const;
-  void applySelectionTransformDrag(const QPointF& curImg);
   void updateMarchingAntsTimer();
-  LassoSelectionMode effectiveLassoMode() const;
-  ColorRangeEyedropperMode effectiveEyedropperMode() const;
+  bool anyOverlayToolActive() const;
 
-  bool hasContent() const;
-  int displayWidth() const;
-  int displayHeight() const;
   int viewportWidth() const;
   int viewportHeight() const;
   ArtboardRect currentArtboardRect() const;
-  QPointF viewportToImage(const QPointF& vpPos, const ArtboardRect& artboard) const;
   CanvasOverlayState buildOverlayState(const ArtboardRect& artboard, const QPointF& origin) const;
-  QImage buildCurrentTargetBaseImage() const;
-  PixelRegionReader makeTargetRegionReader() const;
-  PixelRegionReader makeEffectiveSourceRegionReader() const;
-
   void invalidateViewportCache();
-  void invalidateCpuAntsCache();
   void ensureViewportCache(const ArtboardRect& artboard, const QRectF& visibleArt, double dpr);
   void ensureCpuAntsOverlay(const ArtboardRect& artboard, const QRectF& visibleArt);
-  void updateViewportCacheForDirtyImageRect(const QRect& dirtyImgRect);
 
   std::shared_ptr<const ImageSurface> surface_;
   int canvasOverrideWidth_ = 0;
@@ -200,7 +255,7 @@ class PaintingCanvas : public QFrame {
   PaintingGpuSurface* gpuSurface_ = nullptr;
   CursorOverlayWidget* cursorOverlay_ = nullptr;
 
-  // Progressive CPU fallback state (fast mipmap during motion + multi-threaded Lanczos-2 refine)
+  // Progressive CPU fallback state (fast mipmap during motion + Lanczos-2 refine + tiled stream)
   QTimer* cpuRefineTimer_ = nullptr;
   bool cpuInteractivePreview_ = false;
   QImage viewportCache_;
@@ -212,101 +267,54 @@ class PaintingCanvas : public QFrame {
   bool viewportCacheValid_ = false;
   bool committingStrokePatch_ = false;
 
-  // CPU fallback out-of-core BigTIFF tile streaming state
   std::uint64_t cpuStreamGen_ = 1;
   int cpuLastStreamLevel_ = -1;
   QRect cpuLastStreamTileRange_;
   QRect cpuPendingCommitRect_;
   QImage cpuPendingCommitImage_;
 
-  // CPU fallback O(viewport) screen-space marching ants edge cache
+  // CPU fallback O(viewport) screen-space marching ants cache
   const SelectionMask* cpuAntsMaskPtr_ = nullptr;
   QRectF cpuAntsArtboardRect_;
   QRectF cpuAntsVisibleArt_;
   QPointF cpuAntsDragOffset_;
+  std::uint64_t cpuAntsTransformRev_ = 0;
   std::vector<std::uint32_t> cpuAntsEdgeCoords_;
   QImage cpuAntsOverlay_;
   int cpuAntsRenderedPhase_ = -1;
   bool cpuAntsCacheValid_ = false;
 
-  // Viewport pan state
+  // Shared selection & source state
+  std::shared_ptr<const SelectionMask> selectionMask_;
+  QPointF selectionDragOffsetImg_;
+  QTimer* marchingAntsTimer_ = nullptr;
+  double marchingAntsPhase_ = 0.0;
+  QImage cloneSourceImage_;
+  PixelRegionReader cloneSourceReader_;
+  QImage underlayImage_;
+
+  // Viewport input & pan state
   bool spaceHeld_ = false;
   bool panning_ = false;
-  QPointF panStartPos_;
-  double panStartX_ = 0.0;
-  double panStartY_ = 0.0;
-
-  // Clone Stamp state
-  bool cloneStampActive_ = false;
   bool altHeld_ = false;
   bool shiftHeld_ = false;
   bool ctrlHeld_ = false;
   bool cursorInside_ = false;
   QPointF cursorPos_;
-  CloneStampEngine cloneEngine_;
-  QImage cloneSourceImage_;
-  PixelRegionReader cloneSourceReader_;
-  QImage underlayImage_;
+  QPointF panStartPos_;
+  double panStartX_ = 0.0;
+  double panStartY_ = 0.0;
 
-  // Lasso & pixel selection state
-  bool lassoActive_ = false;
-  LassoUiOptions lassoOptions_;
-  std::shared_ptr<const SelectionMask> selectionMask_;
-  QTimer* marchingAntsTimer_ = nullptr;
-  double marchingAntsPhase_ = 0.0;
-  bool lassoDrawing_ = false;
-  bool lassoDragMoved_ = false;
-  bool lassoPendingMove_ = false;
-  bool lassoMoving_ = false;
-  LassoSelectionMode lassoPressMode_ = LassoSelectionMode::Replace;
-  QPointF lassoPressVp_;
-  QPointF lassoPressImg_;
-  QPointF selectionDragOffsetImg_;
-  std::vector<QPointF> lassoLivePoints_;
+  // Decoupled interactive tool strategies (ordered by modal priority)
+  std::unique_ptr<ColorRangeTool> colorRangeTool_;
+  std::unique_ptr<SelectionTransformTool> selTransformTool_;
+  std::unique_ptr<MoveTool> moveTool_;
+  std::unique_ptr<CloneStampTool> cloneStampTool_;
+  std::unique_ptr<LassoTool> lassoTool_;
+  std::unique_ptr<SpotHealingTool> spotHealingTool_;
+  std::array<ICanvasTool*, 6> toolDispatchOrder_ = {};
 
-  // Spot Healing Brush state
-  bool spotHealingActive_ = false;
-  SpotHealingEngine spotEngine_;
-
-  // Color Range live sampling & preview overlay state
-  bool colorRangeSamplingActive_ = false;
-  bool colorRangeDragging_ = false;
-  ColorRangeEyedropperMode colorRangeEyedropperMode_ = ColorRangeEyedropperMode::Sample;
-  QImage colorRangePreviewImage_;
-
-  // Move Tool interactive drag state
-  bool moveActive_ = false;
-  MoveToolUiOptions moveOptions_;
-  QRect moveContentBoundsImg_;
-  bool moveDragging_ = false;
-  bool moveDuplicateDrag_ = false;
-  bool moveUsedGpuCutPatch_ = false;
-  QPointF movePressImg_;
-  QPointF moveDragOffsetImg_;
-  QRect moveFloatingRectImg_;
-  QImage moveFloatingImage_;
-  QRect moveCutBaseRectImg_;
-  QImage moveCutBasePatch_;
-
-  // Photoshop Transform Selection (Free Transform / Distort) state
-  bool selTransformActive_ = false;
-  SelectionTransformMode selTransformMode_ = SelectionTransformMode::Distort;
-  std::array<QPointF, 4> selTransformSrcQuadImg_ = {};
-  std::array<QPointF, 4> selTransformQuadImg_ = {};
-  std::array<QPointF, 4> selTransformDragStartQuad_ = {};
-  QPointF selTransformPivotImg_;
-  QPointF selTransformDragStartPivot_;
-  QPointF selTransformPressImg_;
-  QTransform selTransformInvH_;
-  double selTransformWSign_ = 1.0;
-  int selTransformHoverHandle_ = -1;
-  int selTransformActiveHandle_ = -1;
-  bool selTransformDragging_ = false;
-  QString selTransformHudText_;
-  std::uint64_t selTransformRevision_ = 0;
-  std::uint64_t cpuAntsTransformRev_ = 0;
-
-  QWidget* statusOverlay_ = nullptr;
+  QFrame* statusOverlay_ = nullptr;
   QLabel* zoomReadout_ = nullptr;
   QLabel* dimsReadout_ = nullptr;
   QScrollBar* hScrollBar_ = nullptr;

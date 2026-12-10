@@ -1,0 +1,514 @@
+#include <QGuiApplication>
+#include <QImage>
+#include <QString>
+#include <QTemporaryDir>
+
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+
+#include "common/TestHelpers.h"
+#include "core/config/MemoryBudget.h"
+#include "core/imaging/CloneStampEngine.h"
+#include "core/imaging/ColorManagement.h"
+#include "core/imaging/ColorRangeEngine.h"
+#include "core/imaging/ImageSurface.h"
+#include "core/imaging/TiledImagePyramid.h"
+#include "pages/painting-restoration/PaintingDocumentModel.h"
+#include "pages/painting-restoration/PaintingLayoutMetrics.h"
+#include "pages/painting-restoration/ViewportCamera.h"
+
+namespace {
+using xuandu_test::makeSyntheticScrollImage;
+using xuandu_test::writeTestTiffRgb8;
+
+void testPaintingLayoutMetrics() {
+  using namespace xuandu;
+
+  const auto mid = computePaintingLayoutMetrics(1440, 900);
+  CHECK(mid.inspectorWidth == 216);
+  CHECK(mid.toolsWidth == 173);
+  CHECK(mid.defaultTrackPanelHeight == 153);
+  CHECK(mid.backButtonMinHeight == 50);
+  CHECK(mid.trackRowHeight == 95);
+  CHECK(mid.trackHeaderWidth == 101);
+
+  const auto small = computePaintingLayoutMetrics(900, 600);
+  CHECK(small.inspectorWidth == 192);
+  CHECK(small.toolsWidth == 152);
+  CHECK(small.defaultTrackPanelHeight == 118);
+
+  const auto large = computePaintingLayoutMetrics(2560, 1440);
+  CHECK(large.inspectorWidth == 236);
+  CHECK(large.toolsWidth == 192);
+  CHECK(large.defaultTrackPanelHeight == 176);
+
+  const auto bounds = computeTrackPanelBounds(900);
+  CHECK(bounds.minHeight == 84);
+  CHECK(bounds.maxHeight == 585);
+  CHECK(clampTrackPanelHeight(40, 900) == 84);
+  CHECK(clampTrackPanelHeight(300, 900) == 300);
+  CHECK(clampTrackPanelHeight(800, 900) == 585);
+}
+
+void testViewportCameraMath() {
+  using namespace xuandu;
+
+  CHECK(std::abs(clampViewportZoom(0.001) - kMinViewportZoom) < 1e-9);
+  CHECK(std::abs(clampViewportZoom(99.0) - kMaxViewportZoom) < 1e-9);
+  CHECK(std::abs(clampViewportZoom(1.5) - 1.5) < 1e-9);
+
+  // Ultra-tall 10GB TIFF proxy (5330 x 12006) fits completely inside a 900x600 viewport without bottom clipping!
+  const ViewportCamera tallFit = computeFitCamera(900.0, 600.0, 5330.0, 12006.0, 24.0);
+  const ArtboardRect tallArt = computeArtboardRect(tallFit, 900.0, 600.0, 5330.0, 12006.0, 1.0);
+  CHECK(tallArt.height <= 600.0 - 47.0);
+  CHECK(tallArt.y >= 23.0 && tallArt.y + tallArt.height <= 600.0 - 23.0);
+
+  const ViewportCamera fit = computeFitCamera(1048, 848, 2000, 1000, 24);
+  CHECK(fit.isFitted);
+  CHECK(std::abs(fit.scale - 0.5) < 1e-6);
+  CHECK(std::abs(fit.panX) < 1e-6);
+  CHECK(std::abs(fit.panY) < 1e-6);
+
+  const ViewportCamera smallFit = computeFitCamera(1000, 800, 400, 300, 24);
+  CHECK(std::abs(smallFit.scale - 1.0) < 1e-6);
+
+  const ViewportCamera zoomed = zoomCameraAtPoint(fit, 1.0, 724.0, 424.0, 1048.0, 848.0);
+  CHECK(!zoomed.isFitted);
+  CHECK(std::abs(zoomed.scale - 1.0) < 1e-6);
+  CHECK(std::abs(zoomed.panX - (-200.0)) < 1e-6);
+
+  const ArtboardRect rect = computeArtboardRect(fit, 1048.0, 848.0, 2000.0, 1000.0, 1.0);
+  CHECK(std::abs(rect.width - 1000.0) < 1e-6);
+  CHECK(std::abs(rect.height - 500.0) < 1e-6);
+}
+
+void testPhotoshopDocumentModel() {
+  using namespace xuandu;
+
+  // 1. Naming conventions (Photoshop Chinese edition)
+  CHECK(makeSequentialName(QStringLiteral("图层"), {}) == QStringLiteral("图层 1"));
+  CHECK(
+      makeSequentialName(QStringLiteral("图层"), {QStringLiteral("图层 1"), QStringLiteral("图层 3")}) ==
+      QStringLiteral("图层 2"));
+  CHECK(
+      makeDuplicateName(QStringLiteral("图层 1"), {QStringLiteral("图层 1")}) ==
+      QStringLiteral("图层 1 拷贝"));
+  CHECK(
+      makeDuplicateName(
+          QStringLiteral("图层 1 拷贝"), {QStringLiteral("图层 1"), QStringLiteral("图层 1 拷贝")}) ==
+      QStringLiteral("图层 1 拷贝 2"));
+  CHECK(
+      makeDuplicateName(
+          QStringLiteral("图层 1 拷贝 2"),
+          {QStringLiteral("图层 1"), QStringLiteral("图层 1 拷贝"), QStringLiteral("图层 1 拷贝 2")}) ==
+      QStringLiteral("图层 1 拷贝 3"));
+
+  PaintingDocumentModel doc;
+  CHECK(doc.groupCount() == 1);
+  CHECK(doc.layerCount() == 0);
+  CHECK(!doc.canDuplicateSelection());
+  CHECK(!doc.canUndo());
+  CHECK(!doc.canRedo());
+
+  // 2. New Layer on empty document -> 1600x1200 blank "图层 1" in "组 1"
+  const auto* l1 = doc.createNewLayer();
+  CHECK(l1 != nullptr);
+  CHECK(l1->name == QStringLiteral("图层 1"));
+  CHECK(l1->kind == PaintingLayerKind::Blank);
+  CHECK(l1->width == kDefaultBlankCanvasWidth && l1->height == kDefaultBlankCanvasHeight);
+  CHECK(doc.canDuplicateSelection());
+  const QString l1Id = l1->id;
+
+  // 3. New Layer while "图层 1" selected -> inserts "图层 2" right after "图层 1"
+  const auto* l2 = doc.createNewLayer();
+  CHECK(l2 != nullptr && l2->name == QStringLiteral("图层 2"));
+  CHECK(doc.groups()[0].layers.size() == 2);
+  CHECK(doc.groups()[0].layers[1].id == l2->id);
+  const QString l2Id = l2->id;
+
+  // 4. Select "图层 1" and create New Layer -> inserts "图层 3" directly above "图层 1" (index 1, before "图层 2")
+  doc.selectLayer(l1Id);
+  const auto* l3 = doc.createNewLayer();
+  CHECK(l3 != nullptr && l3->name == QStringLiteral("图层 3"));
+  CHECK(doc.groups()[0].layers.size() == 3);
+  CHECK(doc.groups()[0].layers[0].id == l1Id);
+  CHECK(doc.groups()[0].layers[1].id == l3->id);
+  CHECK(doc.groups()[0].layers[2].id == l2Id);
+
+  // 5. Duplicate single layer -> "图层 3 拷贝" inserted right after "图层 3" (index 2)
+  CHECK(doc.duplicateSelection());
+  CHECK(doc.groups()[0].layers.size() == 4);
+  CHECK(doc.groups()[0].layers[2].name == QStringLiteral("图层 3 拷贝"));
+  CHECK(doc.activeLayer() && doc.activeLayer()->name == QStringLiteral("图层 3 拷贝"));
+
+  // 6. Multi-select ("图层 1" + Ctrl+Click "图层 3") -> Duplicate both preserving order above selection
+  doc.selectLayer(l1Id);
+  doc.selectLayer(l3->id, {true, false});
+  CHECK(doc.selection().selectedLayerIds.size() == 2);
+  CHECK(doc.duplicateSelection());
+  CHECK(doc.groups()[0].layers.size() == 6);
+  CHECK(doc.groups()[0].layers[2].name == QStringLiteral("图层 1 拷贝"));
+  CHECK(doc.groups()[0].layers[3].name == QStringLiteral("图层 3 拷贝 2"));
+  CHECK(doc.selection().selectedLayerIds.size() == 2);
+
+  // 7. New Group (button click -> empty group "组 2" above active group, selected)
+  const auto* g2 = doc.createNewGroup(false);
+  CHECK(g2 != nullptr && g2->label == QStringLiteral("组 2"));
+  CHECK(g2->layers.empty());
+  CHECK(doc.groupCount() == 2);
+  CHECK(doc.selection().selectedGroupId == g2->id);
+
+  // 8. New Layer while "组 2" is selected -> inserted inside "组 2"
+  const auto* lInG2 = doc.createNewLayer();
+  CHECK(lInG2 != nullptr && lInG2->groupId == g2->id);
+  CHECK(doc.groups()[1].layers.size() == 1);
+
+  // 9. Duplicate selected group ("组 2") -> "组 2 拷贝" with cloned child layer (new layer ID)
+  doc.selectGroup(g2->id);
+  CHECK(doc.canDuplicateSelection());
+  CHECK(doc.duplicateSelection());
+  CHECK(doc.groupCount() == 3);
+  CHECK(doc.groups()[2].label == QStringLiteral("组 2 拷贝"));
+  CHECK(doc.groups()[2].layers.size() == 1);
+  CHECK(doc.groups()[2].layers[0].id != doc.groups()[1].layers[0].id);
+  CHECK(doc.groups()[2].layers[0].groupId == doc.groups()[2].id);
+
+  // 10. Photoshop Ctrl+G (groupSelectedLayers=true): multi-select two layers in "组 1" -> moved into "组 3"
+  const QString g1L0 = doc.groups()[0].layers[0].id;
+  const QString g1L1 = doc.groups()[0].layers[1].id;
+  doc.selectLayer(g1L0);
+  doc.selectLayer(g1L1, {false, true});  // Shift+Click range select
+  CHECK(doc.selection().selectedLayerIds.size() == 2);
+  const auto* g3 = doc.createNewGroup(true);
+  CHECK(g3 != nullptr && g3->label == QStringLiteral("组 3"));
+  CHECK(g3->layers.size() == 2);
+  CHECK(g3->layers[0].id == g1L0 && g3->layers[1].id == g1L1);
+  CHECK(doc.groups()[0].layers.size() == 4);
+
+  // 11. Undo & Redo restores previous group/layer structure cleanly
+  CHECK(doc.canUndo());
+  CHECK(doc.undo());
+  CHECK(doc.groupCount() == 3);
+  CHECK(doc.groups()[0].layers.size() == 6);
+  CHECK(doc.canRedo());
+  CHECK(doc.redo());
+  CHECK(doc.groupCount() == 4);
+  CHECK(doc.groups()[0].layers.size() == 4);
+
+  // 12. Intra-group layer move & no-op detection
+  const QString g0Id = doc.groups()[0].id;
+  const QString g0First = doc.groups()[0].layers[0].id;
+  const QString g0Last = doc.groups()[0].layers[3].id;
+  CHECK(!doc.moveLayers({g0First}, g0Id, 0));  // no-op before self
+  CHECK(!doc.moveLayers({g0First}, g0Id, 1));  // no-op right after self
+  CHECK(doc.moveLayers({g0First}, g0Id, 4));   // move first layer to end of group 0
+  CHECK(doc.groups()[0].layers[3].id == g0First);
+  CHECK(doc.groups()[0].layers[2].id == g0Last);
+
+  // 13. Cross-group multi-layer move + Undo/Redo (groups()[2] is "组 2" with 1 layer)
+  const QString g2Id = doc.groups()[2].id;
+  const QString mvA = doc.groups()[0].layers[0].id;
+  const QString mvB = doc.groups()[0].layers[1].id;
+  CHECK(doc.moveLayers({mvA, mvB}, g2Id, 0));
+  CHECK(doc.groups()[0].layers.size() == 2);
+  CHECK(doc.groups()[2].layers.size() == 3);
+  CHECK(doc.groups()[2].layers[0].id == mvA && doc.groups()[2].layers[0].groupId == g2Id);
+  CHECK(doc.groups()[2].layers[1].id == mvB && doc.groups()[2].layers[1].groupId == g2Id);
+  CHECK(doc.undo());
+  CHECK(doc.groups()[0].layers.size() == 4);
+  CHECK(doc.groups()[2].layers.size() == 1);
+  CHECK(doc.redo());
+  CHECK(doc.groups()[2].layers.size() == 3);
+
+  // 14. Delete single & multiple layers + fallback selection + Undo
+  const int countBeforeDel = doc.layerCount();
+  CHECK(doc.deleteLayers({mvA, mvB}));
+  CHECK(doc.layerCount() == countBeforeDel - 2);
+  CHECK(doc.groups()[2].layers.size() == 1);
+  CHECK(doc.activeLayer() != nullptr && doc.activeLayer()->groupId == g2Id);
+  CHECK(doc.undo());
+  CHECK(doc.layerCount() == countBeforeDel);
+  CHECK(doc.groups()[2].layers.size() == 3);
+
+  // 15. Giant HD Proxy TIFF (e.g. 10GB 12472x28091 decoded as 533x1200 proxy):
+  // Canvas display dimensions MUST match proxy display size so image fills 100% of artboard (zero empty margin),
+  // even after non-destructive Move Tool offset, while retaining original 12472x28091 metadata!
+  {
+    PaintingDocumentModel proxyDoc;
+    QImage proxyImg(533, 1200, QImage::Format_ARGB32_Premultiplied);
+    proxyImg.fill(QColor(0xc8, 0x9e, 0x5c, 255));
+    auto proxySurf = ImageSurface::fromDecodedImage(
+        proxyImg, 12472, 28091, true, QStringLiteral("tif"), 10'737'418'240LL);
+    CHECK(proxySurf != nullptr && proxySurf->isProxy());
+    ImageLoadResult proxyRes;
+    proxyRes.surface = proxySurf;
+    proxyRes.displayName = QStringLiteral("千手千眼观世音菩萨.tif");
+    proxyRes.sourcePath = QStringLiteral("giant.tif");
+    CHECK(proxyDoc.appendImageLayers({proxyRes}) == 1);
+    const auto* proxyLayer = proxyDoc.activeLayer();
+    CHECK(proxyLayer != nullptr);
+    CHECK(proxyLayer->width == 12472 && proxyLayer->height == 28091);
+    CHECK(proxyDoc.layerCanvasDisplaySize(proxyLayer->id) == QSize(533, 1200));
+
+    // Rendered target fills edge-to-edge (bottom-right corner opaque, not empty checkerboard!)
+    const QImage rendered0 = proxyDoc.buildLayerTargetImage(proxyLayer->id);
+    CHECK(rendered0.size() == QSize(533, 1200));
+    CHECK(rendered0.pixelColor(532, 1199).alpha() == 255);
+
+    // Moving proxy layer keeps canvasDisplaySize == (533, 1200) (does NOT jump to 12472x28091!)
+    CHECK(proxyDoc.moveActiveContent(80, 40, false));
+    CHECK(proxyDoc.layerCanvasDisplaySize(proxyLayer->id) == QSize(533, 1200));
+    CHECK(proxyDoc.moveActiveContent(-80, -40, false));
+    CHECK(proxyDoc.buildLayerTargetImage(proxyLayer->id).pixelColor(532, 1199).alpha() == 255);
+  }
+}
+
+void testTiledDocumentUndoBranching() {
+  using namespace xuandu;
+  const QByteArray adobeIcc = makeAdobeRgb1998IccProfile();
+  QTemporaryDir tempDir;
+  CHECK(tempDir.isValid());
+  const QString tiledPath = tempDir.filePath(QStringLiteral("千手千眼_文档分块测试.tif"));
+  CHECK(writeTestTiffRgb8(tiledPath, 1200, 900, true, adobeIcc));
+  QString err;
+  auto pyramid = TiledImagePyramid::openTiff(tiledPath, {}, &err);
+  CHECK(pyramid != nullptr);
+  auto tiledSurface = ImageSurface::fromTiledPyramid(pyramid, QStringLiteral("tif"));
+  CHECK(tiledSurface != nullptr && tiledSurface->isTiled());
+  const QColor tile00Green = tiledSurface->readRegion(QRect(500, 500, 1, 1)).pixelColor(0, 0);
+
+  PaintingDocumentModel doc;
+  ImageLoadResult loadRes;
+  loadRes.sourcePath = tiledPath;
+  loadRes.displayName = QStringLiteral("千手千眼_文档分块测试");
+  loadRes.surface = tiledSurface;
+  CHECK(doc.appendImageLayers({loadRes}) == 1);
+  CHECK(doc.activeContentBounds() == QRect(0, 0, 1200, 900));
+  CHECK(doc.moveActiveContent(50, -30, false));
+  CHECK(doc.activeContentBounds() == QRect(50, -30, 1200, 900));
+  CHECK(doc.undo());
+  CHECK(doc.activeContentBounds() == QRect(0, 0, 1200, 900));
+
+  const QString tiledLayerId = doc.activeLayer()->id;
+  const QColor srcCinnabar = tiledSurface->readRegion(QRect(40, 40, 1, 1)).pixelColor(0, 0);
+  CloneStampEngine tiledClone;
+  CloneStampUiOptions cloneOpts;
+  cloneOpts.sizePx = 30; cloneOpts.hardness = 100; cloneOpts.opacity = 100; cloneOpts.flow = 100;
+  tiledClone.setOptions(cloneOpts);
+  tiledClone.setSamplePoint(QPointF(40.0, 40.0));
+  auto readDoc = [&doc](const QRect& r) { return doc.readCompositeRegion(r, CloneSampleMode::CurrentLayer); };
+  CHECK(!tiledClone.beginStrokeTiled(1200, 900, readDoc, readDoc, QPointF(510.0, 510.0)).isEmpty());
+  CHECK(!tiledClone.continueStroke(QPointF(526.0, 510.0)).isEmpty());
+  const CloneStrokePatch clonePatch = tiledClone.endStrokePatch();
+  CHECK(clonePatch.isValid());
+  CHECK(doc.commitLayerPatch(tiledLayerId, clonePatch));
+  const std::uint64_t revStrokeA = doc.activeLayer()->surface->dirtyTileRevision();
+  const QColor clonedPx = doc.activeLayer()->surface->readRegion(QRect(514, 510, 1, 1)).pixelColor(0, 0);
+  CHECK(std::abs(clonedPx.red() - srcCinnabar.red()) <= 2);
+  CHECK(doc.undo());
+  CHECK(doc.activeLayer()->surface->readRegion(QRect(514, 510, 1, 1)).pixelColor(0, 0) == tile00Green);
+
+  // Undo -> new branch stroke MUST allocate strictly newer dirtyTileRevision()
+  QImage branchPatchImg(24, 24, QImage::Format_ARGB32_Premultiplied);
+  branchPatchImg.fill(QColor(20, 180, 240, 255));
+  CHECK(doc.commitLayerPatch(tiledLayerId, CloneStrokePatch{QRect(200, 200, 24, 24), branchPatchImg}));
+  const std::uint64_t revStrokeB = doc.activeLayer()->surface->dirtyTileRevision();
+  CHECK(revStrokeB > revStrokeA);
+  CHECK(doc.activeLayer()->surface->readRegion(QRect(514, 510, 1, 1)).pixelColor(0, 0) == tile00Green);
+  CHECK(doc.activeLayer()->surface->readRegion(QRect(210, 210, 1, 1)).pixelColor(0, 0) == QColor(20, 180, 240, 255));
+  CHECK(doc.undo());
+  CHECK(doc.undoLabel() == QStringLiteral("导入图像"));
+  CHECK(doc.redoLabel() == QStringLiteral("绘制修复"));
+}
+
+void testNamedHistoryLabels() {
+  xuandu::PaintingDocumentModel doc;
+  CHECK(doc.undoLabel().isEmpty());
+  CHECK(doc.redoLabel().isEmpty());
+
+  CHECK(doc.createNewLayer() != nullptr);
+  CHECK(doc.undoLabel() == QStringLiteral("新建图层"));
+  CHECK(doc.redoLabel().isEmpty());
+
+  CHECK(doc.duplicateSelection());
+  CHECK(doc.undoLabel() == QStringLiteral("复制图层"));
+
+  CHECK(doc.undo());
+  CHECK(doc.undoLabel() == QStringLiteral("新建图层"));
+  CHECK(doc.redoLabel() == QStringLiteral("复制图层"));
+
+  CHECK(doc.redo());
+  CHECK(doc.undoLabel() == QStringLiteral("复制图层"));
+  CHECK(doc.redoLabel().isEmpty());
+}
+
+void testTiledColorRangeLayerViaCopyAndCut() {
+  using namespace xuandu;
+
+  // Lower in-memory canvas pixel budget to 1 MP so a 1600x1200 (1.92 MP) tiled TIFF
+  // triggers the exact same ultra-large BigTIFF (> 64 MP) out-of-core code path!
+  const MemoryBudget prevBudget = memoryBudget();
+  struct BudgetGuard {
+    MemoryBudget saved;
+    ~BudgetGuard() { setMemoryBudget(saved); }
+  } guard{prevBudget};
+  MemoryBudget tightBudget = prevBudget;
+  tightBudget.maxInMemoryCanvasPixels = 1LL * 1024 * 1024;
+  setMemoryBudget(tightBudget);
+
+  QTemporaryDir tempDir;
+  CHECK(tempDir.isValid());
+  const QString tiledPath = tempDir.filePath(QStringLiteral("超大图色彩范围测试.tif"));
+  CHECK(writeTestTiffRgb8(tiledPath, 1600, 1200, true, {}));
+
+  QString err;
+  auto pyramid = TiledImagePyramid::openTiff(tiledPath, {}, &err);
+  CHECK(pyramid != nullptr);
+  auto tiledSurface = ImageSurface::fromTiledPyramid(pyramid, QStringLiteral("tif"));
+  CHECK(tiledSurface != nullptr && tiledSurface->isTiled());
+
+  PaintingDocumentModel doc;
+  ImageLoadResult loadRes;
+  loadRes.sourcePath = tiledPath;
+  loadRes.displayName = QStringLiteral("超大图色彩范围测试");
+  loadRes.surface = tiledSurface;
+  CHECK(doc.appendImageLayers({loadRes}) == 1);
+  const QString srcLayerId = doc.activeLayer()->id;
+
+  // Pick a cinnabar red tile (present from top-left to bottom-right -> bounds span > 1 MP!)
+  const QImage targetImg = doc.buildLayerTargetImage(srcLayerId);
+  CHECK(!targetImg.isNull());
+  ColorRangeParams params;
+  params.mode = ColorRangeMode::SampledColors;
+  params.fuzziness = 24;
+  params.samples = {makeColorRangeSample(targetImg, QPointF(32.0, 32.0))};
+
+  CHECK(doc.applyColorRangeSelection(params));
+  CHECK(doc.hasPixelSelection());
+  const QRect selBounds = doc.selectionMask()->bounds();
+  CHECK(static_cast<std::int64_t>(selBounds.width()) * selBounds.height() >
+        memoryBudget().maxInMemoryCanvasPixels);
+
+  const QColor redOrig = tiledSurface->readRegion(QRect(32, 32, 1, 1)).pixelColor(0, 0);
+  const QColor paperOrig = tiledSurface->readRegion(QRect(160, 32, 1, 1)).pixelColor(0, 0);
+  CHECK(redOrig.alpha() == 255 && paperOrig.alpha() == 255);
+
+  // 1. Layer via Copy (拷贝图层) on > budget tiled selection MUST succeed!
+  const auto* copied = doc.layerViaSelection(false);
+  CHECK(copied != nullptr);
+  CHECK(doc.layerCount() == 2);
+  CHECK(!doc.hasPixelSelection());
+  CHECK(copied->surface != nullptr && copied->surface->isValid() && copied->surface->isTiled());
+  CHECK(copied->surface->tiledPyramid()->pyramidId() != tiledSurface->tiledPyramid()->pyramidId());
+  CHECK(copied->surface->readRegion(QRect(32, 32, 1, 1)).pixelColor(0, 0).alpha() == 255);
+  CHECK(copied->surface->readRegion(QRect(160, 32, 1, 1)).pixelColor(0, 0).alpha() == 0);
+  CHECK(copied->surface->readRegion(QRect(512, 512, 1, 1)).pixelColor(0, 0).alpha() == 0);
+  // Original source layer must remain untouched
+  const auto* srcAfterCopy = doc.findLayerById(srcLayerId);
+  CHECK(srcAfterCopy != nullptr);
+  CHECK(srcAfterCopy->surface->readRegion(QRect(32, 32, 1, 1)).pixelColor(0, 0) == redOrig);
+  CHECK(doc.undoLabel() == QStringLiteral("通过拷贝的图层"));
+
+  // Undo restores original single layer + selection cleanly
+  CHECK(doc.undo());
+  CHECK(doc.layerCount() == 1);
+  CHECK(doc.hasPixelSelection());
+
+  // 2. Layer via Cut (剪切图层) on > budget tiled selection MUST succeed and erase source!
+  const auto* cutLayer = doc.layerViaSelection(true);
+  CHECK(cutLayer != nullptr);
+  CHECK(doc.layerCount() == 2);
+  CHECK(!doc.hasPixelSelection());
+  CHECK(cutLayer->surface != nullptr && cutLayer->surface->isValid() && cutLayer->surface->isTiled());
+  CHECK(cutLayer->surface->readRegion(QRect(32, 32, 1, 1)).pixelColor(0, 0).alpha() == 255);
+  CHECK(cutLayer->surface->readRegion(QRect(160, 32, 1, 1)).pixelColor(0, 0).alpha() == 0);
+
+  const auto* srcAfterCut = doc.findLayerById(srcLayerId);
+  CHECK(srcAfterCut != nullptr && srcAfterCut->surface != nullptr && srcAfterCut->surface->isTiled());
+  CHECK(srcAfterCut->surface->readRegion(QRect(32, 32, 1, 1)).pixelColor(0, 0).alpha() == 0);
+  CHECK(srcAfterCut->surface->readRegion(QRect(160, 32, 1, 1)).pixelColor(0, 0) == paperOrig);
+  CHECK(doc.undoLabel() == QStringLiteral("通过剪切的图层"));
+
+  // Undo restores source pixels cleanly
+  CHECK(doc.undo());
+  CHECK(doc.layerCount() == 1);
+  CHECK(doc.findLayerById(srcLayerId)->surface->readRegion(QRect(32, 32, 1, 1)).pixelColor(0, 0) ==
+        redOrig);
+
+  // 3. Clear Selected Pixels (清除内容 / Delete) on > budget tiled selection MUST also succeed!
+  CHECK(doc.hasPixelSelection());
+  CHECK(doc.clearSelectedPixels());
+  CHECK(doc.findLayerById(srcLayerId)->surface->readRegion(QRect(32, 32, 1, 1)).pixelColor(0, 0)
+            .alpha() == 0);
+  CHECK(doc.findLayerById(srcLayerId)->surface->readRegion(QRect(160, 32, 1, 1)).pixelColor(0, 0) ==
+        paperOrig);
+  CHECK(doc.undo());
+  CHECK(doc.findLayerById(srcLayerId)->surface->readRegion(QRect(32, 32, 1, 1)).pixelColor(0, 0) ==
+        redOrig);
+
+  // 4. Multi-level tiled pyramid (overviewLevel > 0 via width > 8192) + Color Range upscaling + Copy/Cut
+  {
+    const QString widePath = tempDir.filePath(QStringLiteral("超宽多级金字塔测试.tif"));
+    CHECK(writeTestTiffRgb8(widePath, 9000, 256, true, {}));
+    QString wideErr;
+    auto widePyr = TiledImagePyramid::openTiff(widePath, {}, &wideErr);
+    CHECK(widePyr != nullptr && widePyr->overviewLevel() >= 1);
+    auto wideSurf = ImageSurface::fromTiledPyramid(widePyr, QStringLiteral("tif"));
+    CHECK(wideSurf != nullptr && wideSurf->isTiled());
+
+    PaintingDocumentModel wideDoc;
+    ImageLoadResult wideRes;
+    wideRes.sourcePath = widePath;
+    wideRes.displayName = QStringLiteral("超宽多级金字塔测试");
+    wideRes.surface = wideSurf;
+    CHECK(wideDoc.appendImageLayers({wideRes}) == 1);
+    const QString wideId = wideDoc.activeLayer()->id;
+
+    // Overview is downsampled (4500x128); Color Range must upscale cleanly to 9000x256
+    const QImage ovImg = wideDoc.buildLayerTargetImage(wideId);
+    CHECK(ovImg.size() == wideSurf->overviewImage().size());
+    ColorRangeParams wideParams;
+    wideParams.mode = ColorRangeMode::SampledColors;
+    wideParams.fuzziness = 24;
+    wideParams.samples = {makeColorRangeSample(ovImg, QPointF(16.0, 16.0))};
+    CHECK(wideDoc.applyColorRangeSelection(wideParams));
+    CHECK(wideDoc.hasPixelSelection());
+    CHECK(wideDoc.selectionMask()->width() == 9000 && wideDoc.selectionMask()->height() == 256);
+
+    const auto* wideCut = wideDoc.layerViaSelection(true);
+    CHECK(wideCut != nullptr);
+    CHECK(wideCut->surface != nullptr && wideCut->surface->isTiled());
+    CHECK(wideCut->surface->tiledPyramid()->overviewLevel() == widePyr->overviewLevel());
+    CHECK(wideCut->surface->readRegion(QRect(32, 32, 1, 1)).pixelColor(0, 0).alpha() == 255);
+    CHECK(wideCut->surface->readRegion(QRect(160, 32, 1, 1)).pixelColor(0, 0).alpha() == 0);
+    // Overview image of extracted layer must also match selection
+    CHECK(wideCut->surface->overviewImage().pixelColor(16, 16).alpha() == 255);
+    CHECK(wideCut->surface->overviewImage().pixelColor(80, 16).alpha() == 0);
+    // Source layer cut at 1:1 native resolution and in overview
+    const auto* wideSrc = wideDoc.findLayerById(wideId);
+    CHECK(wideSrc != nullptr && wideSrc->surface->isTiled());
+    CHECK(wideSrc->surface->readRegion(QRect(32, 32, 1, 1)).pixelColor(0, 0).alpha() == 0);
+    CHECK(wideSrc->surface->readRegion(QRect(160, 32, 1, 1)).pixelColor(0, 0).alpha() == 255);
+    CHECK(wideSrc->surface->overviewImage().pixelColor(16, 16).alpha() == 0);
+    CHECK(wideSrc->surface->overviewImage().pixelColor(80, 16).alpha() == 255);
+  }
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+  QGuiApplication app(argc, argv);
+  testPaintingLayoutMetrics();
+  testViewportCameraMath();
+  testPhotoshopDocumentModel();
+  testTiledDocumentUndoBranching();
+  testNamedHistoryLabels();
+  testTiledColorRangeLayerViaCopyAndCut();
+  if (xuandu_test::gFailures > 0) {
+    std::cerr << xuandu_test::gFailures << " document check(s) failed.\n";
+    return EXIT_FAILURE;
+  }
+  std::cout << "All document model checks passed.\n";
+  return EXIT_SUCCESS;
+}

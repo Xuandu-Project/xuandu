@@ -3,7 +3,7 @@
 namespace xuandu {
 
 QString appTitle() {
-  return QStringLiteral("玄牍");
+  return QStringLiteral("云画");
 }
 
 bool isWorkspaceView(AppView view) {
