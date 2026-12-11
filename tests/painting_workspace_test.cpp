@@ -1,13 +1,18 @@
 #include <QAbstractButton>
 #include <QApplication>
+#include <QComboBox>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QEventLoop>
 #include <QFile>
 #include <QFrame>
 #include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLayout>
+#include <QLineEdit>
 #include <QMenuBar>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -30,7 +35,10 @@
 #include "app/AppTheme.h"
 #include "app/MainWindow.h"
 #include "common/TestHelpers.h"
+#include "components/AiSettingsDialog.h"
 #include "components/TaskProgressRunner.h"
+#include "core/ai/QwenImageEditClient.h"
+#include "core/config/AiSettings.h"
 #include "core/imaging/ColorManagement.h"
 #include "core/imaging/ImageSurface.h"
 #include "core/imaging/TiledImagePyramid.h"
@@ -72,7 +80,8 @@ void testPaintingWorkspaceUiAndImport(
 
   const auto toolButtons =
       workspace.findChildren<QPushButton*>(QStringLiteral("paintingToolButton"));
-  CHECK(toolButtons.size() == 7);
+  CHECK(toolButtons.size() == 8);
+  CHECK(toolButtons[7]->text() == QStringLiteral("AI 自动修复"));
   CHECK(!toolButtons[1]->isEnabled());
 
   QTemporaryDir tempDir;
@@ -1069,6 +1078,199 @@ void testTiledCanvasAndProgressRunnerUi() {
   }
 }
 
+void testAiRestorationClientAndUi() {
+  using namespace xuandu;
+
+  // 1. Offline Qwen API single-image JSON payload builder & response parser verification
+  QwenImageEditRequest req;
+  req.provider = AiProvider::QwenDashScope;
+  req.modelId = QStringLiteral("qwen-image-3.0-pro");
+  req.primaryImageDataUri = QStringLiteral("data:image/png;base64,AAAA");
+  req.prompt = QStringLiteral("修复古画虫蛀");
+  req.sizeParam = QStringLiteral("1024*768");
+
+  const QByteArray payload = QwenImageEditClient::buildRequestPayload(req);
+  const QJsonObject root = QJsonDocument::fromJson(payload).object();
+  CHECK(root.value(QStringLiteral("model")).toString() == QStringLiteral("qwen-image-3.0-pro"));
+  const QJsonArray content = root.value(QStringLiteral("input"))
+                                 .toObject()
+                                 .value(QStringLiteral("messages"))
+                                 .toArray()[0]
+                                 .toObject()
+                                 .value(QStringLiteral("content"))
+                                 .toArray();
+  CHECK(content.size() == 2);
+  CHECK(content[0].toObject().value(QStringLiteral("image")).toString() == req.primaryImageDataUri);
+  CHECK(content[1].toObject().value(QStringLiteral("text")).toString() == req.prompt);
+  const QJsonObject params = root.value(QStringLiteral("parameters")).toObject();
+  CHECK(params.value(QStringLiteral("size")).toString() == QStringLiteral("1024*768"));
+  CHECK(params.value(QStringLiteral("prompt_extend")).toBool() == false);
+  CHECK(params.value(QStringLiteral("watermark")).toBool() == false);
+
+  const QByteArray dashScopeOk = R"({
+    "request_id": "req-001",
+    "output": {
+      "choices": [{
+        "message": {
+          "role": "assistant",
+          "content": [{"image": "https://dashscope-result.oss.example/restored.png"}]
+        }
+      }]
+    }
+  })";
+  const auto parsedOk = QwenImageEditClient::parseGenerationResponse(dashScopeOk, 200);
+  CHECK(parsedOk.ok);
+  CHECK(parsedOk.requestId == QStringLiteral("req-001"));
+  CHECK(parsedOk.imageUrl == QStringLiteral("https://dashscope-result.oss.example/restored.png"));
+
+  const QByteArray dashScopeErr = R"({
+    "code": "InvalidApiKey",
+    "message": "Invalid API-key provided."
+  })";
+  const auto parsedErr = QwenImageEditClient::parseGenerationResponse(dashScopeErr, 401);
+  CHECK(!parsedErr.ok);
+  CHECK(parsedErr.errorCode == QStringLiteral("InvalidApiKey"));
+  CHECK(parsedErr.errorMessage.contains(QStringLiteral("API Key")));
+
+  // 1b. Volcengine Ark Seedream 5.5 single-image payload & response parsing
+  QwenImageEditRequest seedreamReq;
+  seedreamReq.provider = AiProvider::VolcengineArk;
+  seedreamReq.modelId = QStringLiteral("doubao-seedream-5-5-261028");
+  seedreamReq.primaryImageDataUri = QStringLiteral("data:image/png;base64,CCCC");
+  seedreamReq.prompt = QStringLiteral("修复古画水渍");
+  seedreamReq.sizeParam = QStringLiteral("1280x1024");
+
+  const QByteArray sdPayload = QwenImageEditClient::buildRequestPayload(seedreamReq);
+  const QJsonObject sdRoot = QJsonDocument::fromJson(sdPayload).object();
+  CHECK(sdRoot.value(QStringLiteral("model")).toString() ==
+        QStringLiteral("doubao-seedream-5-5-261028"));
+  CHECK(sdRoot.value(QStringLiteral("prompt")).toString() == seedreamReq.prompt);
+  CHECK(sdRoot.value(QStringLiteral("image")).toString() == seedreamReq.primaryImageDataUri);
+  CHECK(sdRoot.value(QStringLiteral("size")).toString() == QStringLiteral("1280x1024"));
+  CHECK(sdRoot.value(QStringLiteral("output_format")).toString() == QStringLiteral("png"));
+  CHECK(sdRoot.value(QStringLiteral("watermark")).toBool() == false);
+
+  const QByteArray arkOk = R"({
+    "created": 1760000000,
+    "data": [{"url": "https://ark-content.tos-cn-beijing.volces.com/seedream_out.png"}]
+  })";
+  const auto parsedArkOk =
+      QwenImageEditClient::parseGenerationResponse(arkOk, 200, AiProvider::VolcengineArk);
+  CHECK(parsedArkOk.ok);
+  CHECK(parsedArkOk.imageUrl ==
+        QStringLiteral("https://ark-content.tos-cn-beijing.volces.com/seedream_out.png"));
+
+  const QByteArray arkErr = R"({
+    "error": {
+      "code": "AuthenticationError",
+      "message": "The API key format is incorrect."
+    }
+  })";
+  const auto parsedArkErr =
+      QwenImageEditClient::parseGenerationResponse(arkErr, 401, AiProvider::VolcengineArk);
+  CHECK(!parsedArkErr.ok);
+  CHECK(parsedArkErr.errorMessage.contains(QStringLiteral("火山方舟")));
+
+  // 2. MainWindow menu bar has "设置" -> "AI 模型设置" action & Workspace right tool panel opens AI card
+  QTemporaryDir tempDir;
+  CHECK(tempDir.isValid());
+  const QString settingsPath = tempDir.filePath(QStringLiteral("ui_ai_settings.json"));
+  struct StorageGuard {
+    ~StorageGuard() { setAiSettingsStoragePathOverride({}); }
+  } guard;
+  setAiSettingsStoragePathOverride(settingsPath);
+
+  MainWindow win;
+  win.resize(1280, 800);
+  win.openWorkspace(WorkspaceId::PaintingRestoration);
+  QCoreApplication::processEvents();
+  auto* aiSettingsAct = win.findChild<QAction*>(QStringLiteral("menuSettingsAiAction"));
+  CHECK(aiSettingsAct != nullptr);
+
+  auto* ws = win.findChild<PaintingWorkspace*>(QStringLiteral("paintingWorkspace"));
+  CHECK(ws != nullptr);
+  ws->resize(1280, 800);
+  ws->setActiveTool(PaintingActiveTool::AiRestoration);
+  QCoreApplication::processEvents();
+  CHECK(ws->activeTool() == PaintingActiveTool::AiRestoration);
+
+  auto* inspector = ws->findChild<QWidget*>(QStringLiteral("paintingInspector"));
+  auto* body = ws->findChild<QWidget*>(QStringLiteral("inspectorBody"));
+  auto* modelCombo = ws->findChild<QComboBox*>(QStringLiteral("inspectorComboBox"));
+  CHECK(inspector != nullptr && body != nullptr && modelCombo != nullptr);
+  CHECK(ws->findChild<QComboBox*>(QStringLiteral("inspectorAiOutputModeCombo")) == nullptr);
+  CHECK(modelCombo->count() == 2);
+  CHECK(modelCombo->itemData(0).toString() == QStringLiteral("doubao-seedream-5-5-261028"));
+  CHECK(modelCombo->itemData(1).toString() == QStringLiteral("qwen-image-3.0-pro"));
+  CHECK(modelCombo->currentIndex() == 0);
+
+  // Verify in-place surface update preserves canvas zoom level unchanged
+  {
+    auto* canvas = ws->findChild<PaintingCanvas*>(QStringLiteral("paintingViewport"));
+    CHECK(canvas != nullptr);
+    QImage baseImg(1200, 900, QImage::Format_ARGB32_Premultiplied);
+    baseImg.fill(QColor(200, 180, 140, 255));
+    auto surf1 = ImageSurface::fromDecodedImage(baseImg, 1200, 900, false, QStringLiteral("png"), 0);
+    canvas->setSurface(surf1, false);
+    canvas->zoomByFactor(2.5);
+    const ViewportCamera zoomedCam = canvas->camera();
+    CHECK(zoomedCam.scale > 1.0 && !zoomedCam.isFitted);
+    QImage patchImg(100, 100, QImage::Format_ARGB32_Premultiplied);
+    patchImg.fill(QColor(180, 160, 120, 255));
+    auto surf2 = surf1->withPatchedRegion(QRect(200, 200, 100, 100), patchImg);
+    canvas->setSurface(surf2, true);
+    CHECK(std::abs(canvas->camera().scale - zoomedCam.scale) < 1e-6);
+    CHECK(std::abs(canvas->camera().panX - zoomedCam.panX) < 1e-6);
+    CHECK(std::abs(canvas->camera().panY - zoomedCam.panY) < 1e-6);
+  }
+
+  // Regression 1: AI inspector card must NEVER overflow the inspector container width (even at 900x600!)
+  if (inspector->layout()) {
+    inspector->layout()->activate();
+  }
+  QCoreApplication::processEvents();
+  QWidget* aiCard = modelCombo->parentWidget();
+  CHECK(aiCard != nullptr);
+  CHECK(aiCard->minimumSizeHint().width() <= inspector->width());
+  CHECK(aiCard->width() <= inspector->width());
+  CHECK(body->width() <= inspector->width());
+  ws->resize(900, 600);
+  QCoreApplication::processEvents();
+  CHECK(aiCard->minimumSizeHint().width() <= inspector->width());
+  CHECK(aiCard->width() <= inspector->width());
+
+  // Regression 2: Saving Qwen & Seedream API Keys via AiSettingsDialog takes effect immediately & persists
+  CHECK(!hasQwenImageEditApiKey());
+  CHECK(!hasApiKeyForModel(QStringLiteral("doubao-seedream-5-5-261028")));
+  {
+    AiSettingsDialog dlg(&win);
+    auto* keyEdit = dlg.findChild<QLineEdit*>(QStringLiteral("aiSettingsApiKeyEdit"));
+    auto* sdKeyEdit = dlg.findChild<QLineEdit*>(QStringLiteral("aiSettingsSeedreamApiKeyEdit"));
+    auto* saveBtn = dlg.findChild<QPushButton*>(QStringLiteral("aiSettingsSaveButton"));
+    CHECK(keyEdit != nullptr && sdKeyEdit != nullptr && saveBtn != nullptr);
+    keyEdit->setText(QStringLiteral("sk-live-test-987654"));
+    sdKeyEdit->setText(QStringLiteral("ark-live-test-654321"));
+    saveBtn->click();
+    CHECK(dlg.result() == QDialog::Accepted);
+  }
+  CHECK(hasQwenImageEditApiKey());
+  CHECK(hasApiKeyForModel(QStringLiteral("doubao-seedream-5-5-261028")));
+  CHECK(loadAiSettings().qwenImageEditApiKey == QStringLiteral("sk-live-test-987654"));
+  CHECK(loadAiSettings().seedreamApiKey == QStringLiteral("ark-live-test-654321"));
+
+  // Simulate app restart by clearing in-memory cache and re-reading from JSON file on disk
+  setAiSettingsStoragePathOverride(settingsPath);
+  CHECK(hasQwenImageEditApiKey());
+  CHECK(hasApiKeyForModel(QStringLiteral("doubao-seedream-5-5-261028")));
+  CHECK(loadAiSettings().qwenImageEditApiKey == QStringLiteral("sk-live-test-987654"));
+  CHECK(loadAiSettings().seedreamApiKey == QStringLiteral("ark-live-test-654321"));
+
+  ws->refreshAiSettingsState();
+  QCoreApplication::processEvents();
+  auto* openSettingsBtn = aiCard->findChild<QPushButton*>(QStringLiteral("inspectorAiActionButton"));
+  CHECK(openSettingsBtn != nullptr && openSettingsBtn->isHidden());
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1083,6 +1285,7 @@ int main(int argc, char* argv[]) {
   }
   testPaintingWorkspaceUiAndImport(loadedScreenshot, alphaScreenshot, cloneScreenshot);
   testTiledCanvasAndProgressRunnerUi();
+  testAiRestorationClientAndUi();
   if (xuandu_test::gFailures > 0) {
     std::cerr << xuandu_test::gFailures << " UI check(s) failed.\n";
     return EXIT_FAILURE;

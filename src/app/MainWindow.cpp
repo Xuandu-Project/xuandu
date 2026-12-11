@@ -8,6 +8,7 @@
 #include <QMessageBox>
 #include <QStackedWidget>
 
+#include "components/AiSettingsDialog.h"
 #include "pages/home/HomeLayoutMetrics.h"
 #include "pages/home/HomePage.h"
 #include "pages/painting-restoration/PaintingWorkspace.h"
@@ -23,6 +24,11 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
   registerWorkspaceFactory(WorkspaceId::PaintingRestoration, [this](QWidget* stackParent) {
     auto* workspace = new PaintingWorkspace(stackParent);
     connect(workspace, &PaintingWorkspace::backRequested, this, &MainWindow::returnToHome);
+    connect(
+        workspace,
+        &PaintingWorkspace::aiSettingsRequested,
+        this,
+        &MainWindow::openAiSettingsDialog);
     connect(
         workspace,
         &PaintingWorkspace::historyStateChanged,
@@ -89,6 +95,18 @@ void MainWindow::openWorkspace(WorkspaceId id) {
 void MainWindow::returnToHome() {
   viewStack_->setCurrentWidget(homePage_);
   applyViewChrome(AppView::Home);
+}
+
+void MainWindow::openAiSettingsDialog() {
+  AiSettingsDialog dialog(this);
+  if (dialog.exec() == QDialog::Accepted) {
+    if (auto it = mountedWorkspaces_.find(WorkspaceId::PaintingRestoration);
+        it != mountedWorkspaces_.end()) {
+      if (auto* ws = qobject_cast<PaintingWorkspace*>(it->second)) {
+        ws->refreshAiSettingsState();
+      }
+    }
+  }
 }
 
 void MainWindow::setupMenuBar() {
@@ -203,6 +221,12 @@ void MainWindow::setupMenuBar() {
       }
     }
   });
+
+  auto* settingsMenu = menuBar()->addMenu(QStringLiteral("设置(&T)"));
+  settingsMenu->setObjectName(QStringLiteral("menuSettings"));
+  aiSettingsAction_ = settingsMenu->addAction(QStringLiteral("AI 模型设置(&A)…"));
+  aiSettingsAction_->setObjectName(QStringLiteral("menuSettingsAiAction"));
+  connect(aiSettingsAction_, &QAction::triggered, this, &MainWindow::openAiSettingsDialog);
 }
 
 void MainWindow::setupViewStack() {

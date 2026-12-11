@@ -16,6 +16,7 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS
   Core
   Gui
   Widgets
+  Network
   OpenGL
   OpenGLWidgets
 )
@@ -28,6 +29,8 @@ qt_standard_project_setup()
 add_library(xuandu_core STATIC
   src/app/AppRoutes.h
   src/app/AppRoutes.cpp
+  src/core/config/AiSettings.h
+  src/core/config/AiSettings.cpp
   src/core/config/MemoryBudget.h
   src/core/config/MemoryBudget.cpp
   src/core/logging/Logger.h
@@ -59,6 +62,8 @@ endif()
 # 纯图像算法与解码核心层（BigTIFF 分块金字塔、lcms2 ICC 色彩管理、选区、污点修复与仿制图章，零业务页面与 Widgets 依赖）
 add_library(xuandu_imaging STATIC
   src/core/imaging/ImagingTypes.h
+  src/core/imaging/AiRestorationEngine.h
+  src/core/imaging/AiRestorationEngine.cpp
   src/core/imaging/CloneStampEngine.h
   src/core/imaging/CloneStampEngine.cpp
   src/core/imaging/ColorManagement.h
@@ -132,10 +137,14 @@ add_library(xuandu_app STATIC
   src/app/AppStyleSheets.cpp
   src/app/MainWindow.h
   src/app/MainWindow.cpp
+  src/components/AiSettingsDialog.h
+  src/components/AiSettingsDialog.cpp
   src/components/ImageProgressDialog.h
   src/components/ImageProgressDialog.cpp
   src/components/TaskProgressRunner.h
   src/components/TaskProgressRunner.cpp
+  src/core/ai/QwenImageEditClient.h
+  src/core/ai/QwenImageEditClient.cpp
   src/pages/home/HomePage.h
   src/pages/home/HomePage.cpp
   src/pages/painting-restoration/PaintingWorkspace.h
@@ -158,6 +167,8 @@ add_library(xuandu_app STATIC
   src/pages/painting-restoration/components/inspector/CloneStampInspectorCard.cpp
   src/pages/painting-restoration/components/inspector/SpotHealingInspectorCard.h
   src/pages/painting-restoration/components/inspector/SpotHealingInspectorCard.cpp
+  src/pages/painting-restoration/components/inspector/AiRestorationInspectorCard.h
+  src/pages/painting-restoration/components/inspector/AiRestorationInspectorCard.cpp
   src/pages/painting-restoration/components/PaintingCanvas.h
   src/pages/painting-restoration/components/PaintingCanvas.cpp
   src/pages/painting-restoration/tools/ICanvasTool.h
@@ -181,6 +192,7 @@ add_library(xuandu_app STATIC
 
 target_link_libraries(xuandu_app PUBLIC
   xuandu_render
+  Qt6::Network
 )
 
 qt_add_executable(xuandu_qt

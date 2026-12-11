@@ -6,6 +6,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QProgressBar>
+#include <QPushButton>
 #include <QShowEvent>
 #include <QVBoxLayout>
 
@@ -71,6 +72,23 @@ void ImageProgressDialog::buildUi() {
   layout->addWidget(itemLabel_);
   layout->addWidget(progressBar_);
   layout->addLayout(footerRow);
+
+  auto* cancelRow = new QHBoxLayout();
+  cancelRow->setContentsMargins(0, 12, 0, 0);
+  cancelRow->addStretch(1);
+  cancelButton_ = new QPushButton(QStringLiteral("取消"), this);
+  cancelButton_->setObjectName(QStringLiteral("progressCancelButton"));
+  cancelButton_->setCursor(Qt::PointingHandCursor);
+  cancelButton_->hide();
+  connect(cancelButton_, &QPushButton::clicked, this, [this]() {
+    if (cancelButton_) {
+      cancelButton_->setEnabled(false);
+      cancelButton_->setText(QStringLiteral("正在取消…"));
+    }
+    emit cancelRequested();
+  });
+  cancelRow->addWidget(cancelButton_);
+  layout->addLayout(cancelRow);
 }
 
 void ImageProgressDialog::applyStyleSheet() {
@@ -104,7 +122,23 @@ void ImageProgressDialog::applyStyleSheet() {
       "QProgressBar#progressBar::chunk {"
       "  border-radius: 5px;"
       "  background-color: #5aa9ff;"
-      "}"));
+      "}"
+      "QPushButton#progressCancelButton {"
+      "  min-width: 72px; padding: 5px 12px;"
+      "  border: 1px solid #5c5c5c; border-radius: 3px;"
+      "  background-color: #424242; color: #e2e2e2; font-size: 12px;"
+      "}"
+      "QPushButton#progressCancelButton:hover:enabled { background-color: #525252; }"
+      "QPushButton#progressCancelButton:disabled { color: #909090; background-color: #3a3a3a; }"));
+}
+
+void ImageProgressDialog::setCancellable(bool cancellable) {
+  cancellable_ = cancellable;
+  if (cancelButton_) {
+    cancelButton_->setEnabled(true);
+    cancelButton_->setText(QStringLiteral("取消"));
+    cancelButton_->setVisible(cancellable);
+  }
 }
 
 void ImageProgressDialog::setProgress(
@@ -165,6 +199,13 @@ void ImageProgressDialog::showEvent(QShowEvent* event) {
 
 void ImageProgressDialog::keyPressEvent(QKeyEvent* event) {
   if (event->key() == Qt::Key_Escape) {
+    if (cancellable_) {
+      if (cancelButton_ && cancelButton_->isEnabled()) {
+        cancelButton_->click();
+      }
+      event->accept();
+      return;
+    }
     event->ignore();
     return;
   }

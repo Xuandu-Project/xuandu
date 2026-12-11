@@ -1238,6 +1238,129 @@ const PaintingLayerRecord* PaintingDocumentModel::layerViaSelection(bool cutFrom
   return findLayerById(createdId);
 }
 
+AiSelectionEvaluation PaintingDocumentModel::evaluateAiSelection(
+    int contextPaddingPct,
+    const QString& modelId) const {
+  const PaintingLayerRecord* active = activeLayer();
+  if (!active || !active->surface || !active->surface->isValid()) {
+    return evaluateAiSelectionEligibility(false, {}, nullptr, contextPaddingPct, modelId);
+  }
+  const QRect layerRect(
+      active->offsetX,
+      active->offsetY,
+      active->surface->displayWidth(),
+      active->surface->displayHeight());
+  return evaluateAiSelectionEligibility(
+      true, layerRect, present_.selectionMask.get(), contextPaddingPct, modelId);
+}
+
+PreparedAiRestorationJob PaintingDocumentModel::prepareAiRestorationJob(
+    const AiRestorationOptions& options,
+    QString* outError) const {
+  const PaintingLayerRecord* active = activeLayer();
+  if (!active || !active->surface || !active->surface->isValid()) {
+    if (outError) {
+      *outError = QStringLiteral("请先打开并选中有效的书画图像图层。");
+    }
+    return {};
+  }
+  if (!hasPixelSelection()) {
+    if (outError) {
+      *outError = QStringLiteral("请先使用套索工具框选需要修复的局部区域。");
+    }
+    return {};
+  }
+
+  const QRect layerRect(
+      active->offsetX,
+      active->offsetY,
+      active->surface->displayWidth(),
+      active->surface->displayHeight());
+  auto reader = [this](const QRect& canvasRect) {
+    return readCompositeRegion(canvasRect, CloneSampleMode::CurrentLayer);
+  };
+  return xuandu::prepareAiRestorationJob(
+      layerRect, *present_.selectionMask, reader, options, outError);
+}
+
+bool PaintingDocumentModel::commitAiRestoredPatch(
+    const QString& targetLayerId,
+    const ComposedAiRestorationPatch& patch,
+    const QString& historyLabel) {
+  if (!patch.isValid()) {
+    return false;
+  }
+
+  PaintingDocumentSnapshot next = present_;
+  flattenFloatingIntoSnapshot(next);
+
+  const std::size_t groupIdx = findGroupIndexForLayer(next, targetLayerId);
+  if (groupIdx >= next.groups.size()) {
+    return false;
+  }
+  auto& targetGroup = next.groups[groupIdx];
+  std::size_t layerIdx = targetGroup.layers.size();
+  for (std::size_t i = 0; i < targetGroup.layers.size(); ++i) {
+    if (targetGroup.layers[i].id == targetLayerId) {
+      layerIdx = i;
+      break;
+    }
+  }
+  if (layerIdx >= targetGroup.layers.size()) {
+    return false;
+  }
+
+  PaintingLayerRecord& targetLayer = targetGroup.layers[layerIdx];
+  if (!targetLayer.surface || !targetLayer.surface->isValid()) {
+    return false;
+  }
+
+  const QRect layerRect(
+      targetLayer.offsetX,
+      targetLayer.offsetY,
+      targetLayer.surface->displayWidth(),
+      targetLayer.surface->displayHeight());
+  const QRect overlap = patch.canvasRect.intersected(layerRect);
+  if (overlap.isEmpty()) {
+    return false;
+  }
+
+  const QRect localRect = overlap.translated(-targetLayer.offsetX, -targetLayer.offsetY);
+  QImage mergedRegion = targetLayer.surface->readRegion(localRect);
+  if (mergedRegion.isNull() || mergedRegion.size() != localRect.size()) {
+    return false;
+  }
+  if (mergedRegion.format() != QImage::Format_ARGB32_Premultiplied) {
+    mergedRegion = mergedRegion.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+  }
+
+  const int srcOffX = overlap.left() - patch.canvasRect.left();
+  const int srcOffY = overlap.top() - patch.canvasRect.top();
+  for (int row = 0; row < localRect.height(); ++row) {
+    const auto* pRow =
+        reinterpret_cast<const QRgb*>(patch.premulPatchImage.constScanLine(srcOffY + row)) +
+        srcOffX;
+    auto* dRow = reinterpret_cast<QRgb*>(mergedRegion.scanLine(row));
+    for (int col = 0; col < localRect.width(); ++col) {
+      dRow[col] = compositePremulOver(dRow[col], pRow[col]);
+    }
+  }
+
+  auto restoredSurface = targetLayer.surface->withPatchedRegion(localRect, mergedRegion);
+  if (!restoredSurface || !restoredSurface->isValid()) {
+    return false;
+  }
+
+  // Apply directly onto the current layer (keeps layer ID & canvas viewport zoom/pan intact!)
+  targetLayer.surface = std::move(restoredSurface);
+  next.selectionMask.reset();
+
+  commitState(
+      std::move(next),
+      historyLabel.trimmed().isEmpty() ? QStringLiteral("AI 自动修复") : historyLabel.trimmed());
+  return true;
+}
+
 QRect PaintingDocumentModel::activeContentBounds() const {
   const PaintingLayerRecord* active = activeLayer();
   if (!active) {

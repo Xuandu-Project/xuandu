@@ -12,7 +12,9 @@
 #include <vector>
 
 #include "common/TestHelpers.h"
+#include "core/config/AiSettings.h"
 #include "core/config/MemoryBudget.h"
+#include "core/imaging/AiRestorationEngine.h"
 #include "core/imaging/CloneStampEngine.h"
 #include "core/imaging/ColorManagement.h"
 #include "core/imaging/ColorRangeEngine.h"
@@ -1021,6 +1023,173 @@ void testCoreInfraAndMemoryBudget() {
   Logger::setMinLevel(LogLevel::Info);
 }
 
+void testAiSettingsAndRestorationEngine() {
+  using namespace xuandu;
+
+  // 1. Model catalog & persistent settings isolation (Seedream 5.5 default + Qwen)
+  const auto& models = availableAiRestorationModels();
+  CHECK(models.size() == 2);
+  CHECK(models[0].id == QStringLiteral("doubao-seedream-5-5-261028"));
+  CHECK(models[0].provider == AiProvider::VolcengineArk);
+  CHECK(models[1].id == QStringLiteral("qwen-image-3.0-pro"));
+  CHECK(models[1].provider == AiProvider::QwenDashScope);
+  CHECK(defaultAiRestorationModelId() == QStringLiteral("doubao-seedream-5-5-261028"));
+  CHECK(findAiModelSpec(QStringLiteral("qwen-image-3.0-pro")) != nullptr);
+  CHECK(findAiModelSpec(QStringLiteral("doubao-seedream-5-5-261028")) != nullptr);
+
+  QTemporaryDir tempDir;
+  CHECK(tempDir.isValid());
+  const QString iniPath = tempDir.filePath(QStringLiteral("ai_settings_test.json"));
+  struct StorageGuard {
+    ~StorageGuard() { setAiSettingsStoragePathOverride({}); }
+  } guard;
+  setAiSettingsStoragePathOverride(iniPath);
+  CHECK(!hasQwenImageEditApiKey());
+  CHECK(!hasApiKeyForModel(QStringLiteral("doubao-seedream-5-5-261028")));
+  AiSettings s;
+  s.qwenImageEditApiKey = QStringLiteral("sk-test-qwen-key-123");
+  s.endpointUrl = defaultQwenImageEditEndpoint();
+  s.seedreamApiKey = QStringLiteral("ark-test-seedream-key-456");
+  s.seedreamEndpointUrl = defaultSeedreamEndpoint();
+  s.defaultModelId = defaultAiRestorationModelId();
+  CHECK(saveAiSettings(s));
+  CHECK(hasQwenImageEditApiKey());
+  CHECK(hasApiKeyForModel(QStringLiteral("doubao-seedream-5-5-261028")));
+  const AiSettings loaded = loadAiSettings();
+  CHECK(loaded.qwenImageEditApiKey == QStringLiteral("sk-test-qwen-key-123"));
+  CHECK(loaded.endpointUrl == defaultQwenImageEditEndpoint());
+  CHECK(loaded.seedreamApiKey == QStringLiteral("ark-test-seedream-key-456"));
+  CHECK(loaded.seedreamEndpointUrl == defaultSeedreamEndpoint());
+
+  // 2. Context expansion & API size calculation
+  const QRect giantLayer(0, 0, 12000, 9000);
+  const QRect smallWormhole(5000, 4000, 80, 60);
+  const QRect ctxSmall = computeAiContextRect(smallWormhole, giantLayer, 40);
+  CHECK(ctxSmall.contains(smallWormhole));
+  CHECK(ctxSmall.width() >= kAiMinApiEdge && ctxSmall.height() >= kAiMinApiEdge);
+  CHECK(giantLayer.contains(ctxSmall));
+
+  const QSize apiSmall = computeAiApiSize(ctxSmall.size());
+  CHECK((apiSmall.width() % 16) == 0 && (apiSmall.height() % 16) == 0);
+  CHECK(static_cast<std::int64_t>(apiSmall.width()) * apiSmall.height() >= kAiMinApiPixels);
+  CHECK(static_cast<std::int64_t>(apiSmall.width()) * apiSmall.height() <= kAiMaxApiPixels);
+
+  // Seedream 5.5 enforces >= 1024*1024 pixel floor and "WxH" size formatting
+  const QSize apiSeedream =
+      computeAiApiSize(ctxSmall.size(), QStringLiteral("doubao-seedream-5-5-261028"));
+  CHECK((apiSeedream.width() % 16) == 0 && (apiSeedream.height() % 16) == 0);
+  CHECK(static_cast<std::int64_t>(apiSeedream.width()) * apiSeedream.height() >= 1024LL * 1024);
+
+  // 3. Selection eligibility: Ready / WarningOversized / BlockedTooLarge
+  auto okMask = SelectionMask::fromPolygon(
+      5000,
+      5000,
+      {QPointF(100, 100), QPointF(400, 100), QPointF(400, 350), QPointF(100, 350)},
+      false,
+      0);
+  const auto evalReady = evaluateAiSelectionEligibility(true, QRect(0, 0, 5000, 5000), okMask.get());
+  CHECK(evalReady.status == AiSelectionStatus::Ready && evalReady.canRun());
+
+  auto warnMask = SelectionMask::fromPolygon(
+      5000,
+      5000,
+      {QPointF(100, 100), QPointF(2600, 100), QPointF(2600, 600), QPointF(100, 600)},
+      false,
+      0);
+  // 2500px > Qwen 2048px cap -> WarningOversized; <= Seedream 5.5 2880px cap -> Ready
+  const auto evalWarnQwen = evaluateAiSelectionEligibility(
+      true, QRect(0, 0, 5000, 5000), warnMask.get(), 40, QStringLiteral("qwen-image-3.0-pro"));
+  CHECK(evalWarnQwen.status == AiSelectionStatus::WarningOversized && evalWarnQwen.canRun());
+  const auto evalSeedreamOk = evaluateAiSelectionEligibility(
+      true,
+      QRect(0, 0, 5000, 5000),
+      warnMask.get(),
+      40,
+      QStringLiteral("doubao-seedream-5-5-261028"));
+  CHECK(evalSeedreamOk.status == AiSelectionStatus::Ready && evalSeedreamOk.canRun());
+
+  auto warnSeedreamMask = SelectionMask::fromPolygon(
+      5000,
+      5000,
+      {QPointF(100, 100), QPointF(3300, 100), QPointF(3300, 600), QPointF(100, 600)},
+      false,
+      0);
+  const auto evalWarnSeedream = evaluateAiSelectionEligibility(
+      true, QRect(0, 0, 5000, 5000), warnSeedreamMask.get(), 40);
+  CHECK(evalWarnSeedream.status == AiSelectionStatus::WarningOversized &&
+        evalWarnSeedream.canRun());
+
+  auto hugeMask = SelectionMask::createAll(5000, 5000);
+  const auto evalBlocked =
+      evaluateAiSelectionEligibility(true, QRect(0, 0, 5000, 5000), hugeMask.get());
+  CHECK(evalBlocked.status == AiSelectionStatus::BlockedTooLarge && !evalBlocked.canRun());
+
+  // 4. Single-image prompt prep + built-in default prompt + boundary color alignment + strict mask clip
+  QImage canvas(800, 600, QImage::Format_ARGB32_Premultiplied);
+  canvas.fill(QColor(210, 190, 150, 255));  // Aged Xuan paper
+  {
+    QPainter p(&canvas);
+    p.fillRect(300, 220, 140, 120, QColor(30, 25, 20, 255));  // Simulated dark wormhole damage
+  }
+  auto selMask = SelectionMask::fromPolygon(
+      800,
+      600,
+      {QPointF(300, 220), QPointF(440, 220), QPointF(440, 340), QPointF(300, 340)},
+      false,
+      0);
+
+  AiRestorationOptions opts;
+  CHECK(opts.modelId == QStringLiteral("doubao-seedream-5-5-261028"));
+  opts.colorMatchBoundary = true;
+  opts.edgeFeatherPx = 4;
+  opts.userPrompt.clear();  // Empty prompt must auto-use built-in default prompt
+
+  QString err;
+  const PreparedAiRestorationJob job = prepareAiRestorationJob(
+      canvas.rect(),
+      *selMask,
+      [&](const QRect& r) { return canvas.copy(r); },
+      opts,
+      &err);
+  CHECK(job.isValid());
+  CHECK(err.isEmpty());
+  CHECK(job.provider == AiProvider::VolcengineArk);
+  CHECK(job.sizeParam.contains(QLatin1Char('x')));
+  CHECK(job.primaryDataUri.startsWith(QStringLiteral("data:image/")));
+  CHECK(job.effectivePrompt.contains(defaultAiRestorationPrompt()));
+
+  // Simulate AI returning a clean paper patch WITH a +20 brightness drift + modified corner
+  QImage fakeAiReturn(job.apiSize, QImage::Format_ARGB32_Premultiplied);
+  fakeAiReturn.fill(QColor(230, 210, 170, 255));  // +20 brightness cast
+  fakeAiReturn.setPixelColor(4, 4, QColor(10, 240, 10, 255));  // Unwanted change outside selection!
+
+  const ComposedAiRestorationPatch composed = composeAiRestorationPatch(job, fakeAiReturn, &err);
+  CHECK(composed.isValid());
+  // Outside the selection (e.g. top-left of contextRect) must NOT be included in composed patch
+  CHECK(!composed.canvasRect.contains(job.contextRect.topLeft()));
+  // Inside selection center: color alignment pulled +20 drift back close to paper (210, 190, 150)
+  const QPoint centerInPatch = QPoint(370, 280) - composed.canvasRect.topLeft();
+  const QColor centerPx = composed.premulPatchImage.pixelColor(centerInPatch);
+  CHECK(centerPx.alpha() == 255);
+  CHECK(std::abs(centerPx.red() - 210) <= 4);
+  CHECK(std::abs(centerPx.green() - 190) <= 4);
+  CHECK(std::abs(centerPx.blue() - 150) <= 4);
+
+  // Verify Qwen job preparation sets QwenDashScope provider & "W*H" size format
+  AiRestorationOptions qwenOpts = opts;
+  qwenOpts.modelId = QStringLiteral("qwen-image-3.0-pro");
+  const PreparedAiRestorationJob qwenJob = prepareAiRestorationJob(
+      canvas.rect(),
+      *selMask,
+      [&](const QRect& r) { return canvas.copy(r); },
+      qwenOpts,
+      &err);
+  CHECK(qwenJob.isValid());
+  CHECK(qwenJob.provider == AiProvider::QwenDashScope);
+  CHECK(qwenJob.sizeParam.contains(QLatin1Char('*')));
+  CHECK(!qwenJob.sizeParam.contains(QLatin1Char('x')));
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1034,6 +1203,7 @@ int main(int argc, char* argv[]) {
   testColorRangeEngine();
   testViewportResamplerAndConsistency();
   testIccColorManagementAndTiledPyramid();
+  testAiSettingsAndRestorationEngine();
   if (xuandu_test::gFailures > 0) {
     std::cerr << xuandu_test::gFailures << " imaging check(s) failed.\n";
     return EXIT_FAILURE;

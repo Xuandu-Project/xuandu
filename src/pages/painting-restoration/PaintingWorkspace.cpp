@@ -4,6 +4,7 @@
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QKeySequence>
+#include <QMessageBox>
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QPainter>
@@ -19,8 +20,11 @@
 #include <functional>
 
 #include "app/AppTheme.h"
+#include "components/AiSettingsDialog.h"
 #include "components/ImageProgressDialog.h"
 #include "components/TaskProgressRunner.h"
+#include "core/ai/QwenImageEditClient.h"
+#include "core/config/AiSettings.h"
 #include "core/imaging/CloneStampEngine.h"
 #include "pages/painting-restoration/PaintingLayoutMetrics.h"
 #include "pages/painting-restoration/components/ColorRangeDialog.h"
@@ -132,11 +136,14 @@ PaintingWorkspace::PaintingWorkspace(QWidget* parent) : QWidget(parent) {
   syncLassoOptionsToUi();
   syncCloneOptionsToUi();
   syncSpotHealingOptionsToUi();
+  syncAiOptionsToUi();
   syncUiFromDocument(true);
   applyResponsiveLayout(1280, 800);
 }
 
-PaintingWorkspace::~PaintingWorkspace() = default;
+PaintingWorkspace::~PaintingWorkspace() {
+  cancelAiRestoration();
+}
 
 void PaintingWorkspace::buildUi() {
   auto* rootLayout = new QVBoxLayout(this);
@@ -194,6 +201,9 @@ void PaintingWorkspace::buildUi() {
   });
   connect(tools_, &PaintingTools::toggleSpotHealingRequested, this, [this]() {
     toggleTool(PaintingActiveTool::SpotHealing);
+  });
+  connect(tools_, &PaintingTools::toggleAiRestorationRequested, this, [this]() {
+    toggleTool(PaintingActiveTool::AiRestoration);
   });
 
   // Wire Inspector Move Tool options & canvas alignment -> Canvas / Document
@@ -379,6 +389,35 @@ void PaintingWorkspace::buildUi() {
         canvas_->setSpotHealingOptions(spotOptions_);
         refreshCloneSources();
       });
+
+  // Wire Inspector AI Automatic Restoration options & actions
+  connect(
+      inspector_,
+      &PaintingInspector::aiOptionsChanged,
+      this,
+      [this](const AiRestorationOptions& options) {
+        aiOptions_ = options;
+        if (inspector_) {
+          const bool hasKey = hasApiKeyForModel(aiOptions_.modelId);
+          inspector_->setAiApiKeyConfigured(hasKey);
+          if (hasKey) {
+            inspector_->setAiFeedbackMessage({}, false);
+          }
+          inspector_->setAiSelectionEvaluation(
+              document_.evaluateAiSelection(aiOptions_.contextPaddingPct, aiOptions_.modelId));
+        }
+      });
+  connect(
+      inspector_,
+      &PaintingInspector::aiStartRestorationRequested,
+      this,
+      &PaintingWorkspace::startAiRestoration);
+  connect(inspector_, &PaintingInspector::aiOpenSettingsRequested, this, [this]() {
+    emit aiSettingsRequested();
+  });
+  connect(inspector_, &PaintingInspector::aiSelectLassoRequested, this, [this]() {
+    setActiveTool(PaintingActiveTool::Lasso);
+  });
 
   // Wire Inspector Clone Stamp options -> Canvas
   connect(inspector_, &PaintingInspector::cloneSizeChanged, this, [this](int sizePx) {
@@ -633,7 +672,8 @@ void PaintingWorkspace::setActiveTool(PaintingActiveTool tool) {
   if (canvas_) {
     const bool moveActive = (tool == PaintingActiveTool::Move);
     const bool cloneActive = (tool == PaintingActiveTool::CloneStamp);
-    const bool lassoActive = (tool == PaintingActiveTool::Lasso);
+    const bool lassoActive =
+        (tool == PaintingActiveTool::Lasso || tool == PaintingActiveTool::AiRestoration);
     const bool spotActive = (tool == PaintingActiveTool::SpotHealing);
     canvas_->setMoveActive(moveActive);
     canvas_->setCloneStampActive(cloneActive);
@@ -642,6 +682,9 @@ void PaintingWorkspace::setActiveTool(PaintingActiveTool tool) {
     if (cloneActive || spotActive) {
       refreshCloneSources();
     }
+  }
+  if (tool == PaintingActiveTool::AiRestoration) {
+    refreshAiSettingsState();
   }
 }
 
@@ -990,6 +1033,238 @@ void PaintingWorkspace::closeColorRangeSession() {
   }
 }
 
+void PaintingWorkspace::refreshAiSettingsState() {
+  if (inspector_) {
+    const bool hasKey = hasApiKeyForModel(aiOptions_.modelId);
+    inspector_->setAiApiKeyConfigured(hasKey);
+    if (hasKey) {
+      inspector_->setAiFeedbackMessage({}, false);
+    }
+    inspector_->setAiSelectionEvaluation(
+        document_.evaluateAiSelection(aiOptions_.contextPaddingPct, aiOptions_.modelId));
+  }
+}
+
+void PaintingWorkspace::startAiRestoration() {
+  if (isBusy()) {
+    return;
+  }
+
+  const AiModelSpec* modelSpec = findAiModelSpec(aiOptions_.modelId);
+  const AiProvider targetProvider =
+      modelSpec ? modelSpec->provider : AiProvider::QwenDashScope;
+  const QString targetProviderLabel = providerDisplayName(targetProvider);
+
+  AiSettings settings = loadAiSettings();
+  if (apiKeyForProvider(settings, targetProvider).isEmpty()) {
+    AiSettingsDialog dialog(window());
+    if (dialog.exec() != QDialog::Accepted) {
+      refreshAiSettingsState();
+      return;
+    }
+    refreshAiSettingsState();
+    settings = loadAiSettings();
+    if (apiKeyForProvider(settings, targetProvider).isEmpty()) {
+      if (inspector_) {
+        inspector_->setAiFeedbackMessage(
+            QStringLiteral("未填写 %1 API Key，无法发起 AI 修复。").arg(targetProviderLabel), true);
+      }
+      return;
+    }
+  }
+
+  const PaintingLayerRecord* active = document_.activeLayer();
+  if (!active || !active->surface || !active->surface->isValid()) {
+    if (inspector_) {
+      inspector_->setAiFeedbackMessage(QStringLiteral("请先打开一幅有效的书画图像。"), true);
+    }
+    return;
+  }
+
+  const AiSelectionEvaluation eval =
+      document_.evaluateAiSelection(aiOptions_.contextPaddingPct, aiOptions_.modelId);
+  if (!eval.canRun()) {
+    if (inspector_) {
+      inspector_->setAiSelectionEvaluation(eval);
+      inspector_->setAiFeedbackMessage(eval.statusText, true);
+    }
+    return;
+  }
+
+  if (inspector_) {
+    inspector_->setAiFeedbackMessage({}, false);
+  }
+
+  PreparedAiRestorationJob job;
+  QString prepError;
+  runBusyTask(
+      QStringLiteral("AI 自动修复"),
+      QString{},
+      QStringLiteral("正在准备修复图像…"),
+      -1.0,
+      [&](const TaskProgressCallback&) {
+        job = document_.prepareAiRestorationJob(aiOptions_, &prepError);
+      });
+
+  if (!job.isValid()) {
+    const QString errMsg =
+        prepError.isEmpty() ? QStringLiteral("准备 AI 修复数据失败。") : prepError;
+    if (inspector_) {
+      inspector_->setAiFeedbackMessage(errMsg, true);
+    }
+    return;
+  }
+
+  if (!aiClient_) {
+    aiClient_ = new QwenImageEditClient(this);
+    connect(
+        aiClient_,
+        &QwenImageEditClient::progressChanged,
+        this,
+        [this](const QString& stage, double /*fraction*/) {
+          if (aiProgressDialog_) {
+            aiProgressDialog_->setProgress(
+                QStringLiteral("AI 自动修复"), QString{}, stage, -1.0);
+          }
+        });
+    connect(
+        aiClient_,
+        &QwenImageEditClient::finished,
+        this,
+        &PaintingWorkspace::handleAiClientFinished);
+    connect(
+        aiClient_,
+        &QwenImageEditClient::failed,
+        this,
+        &PaintingWorkspace::handleAiClientFailed);
+  }
+
+  pendingAiTargetLayerId_ = active->id;
+  pendingAiJob_ = std::move(job);
+  aiRunning_ = true;
+  if (inspector_) {
+    inspector_->setAiRunning(true);
+  }
+  emitHistoryState();
+
+  QWidget* modalHost = window();
+  if (modalHost && modalHost->isVisible()) {
+    if (!aiProgressDialog_) {
+      aiProgressDialog_ = new ImageProgressDialog(modalHost);
+      connect(
+          aiProgressDialog_,
+          &ImageProgressDialog::cancelRequested,
+          this,
+          &PaintingWorkspace::cancelAiRestoration);
+    }
+    aiProgressDialog_->setCancellable(true);
+    aiProgressDialog_->setProgress(
+        QStringLiteral("AI 自动修复"),
+        QString{},
+        QStringLiteral("正在进行自动修复…"),
+        -1.0);
+    aiProgressDialog_->show();
+    aiProgressDialog_->raise();
+  }
+
+  QwenImageEditRequest req;
+  req.provider = pendingAiJob_.provider;
+  req.endpointUrl = endpointForProvider(settings, pendingAiJob_.provider);
+  req.apiKey = apiKeyForProvider(settings, pendingAiJob_.provider);
+  req.modelId = pendingAiJob_.modelId;
+  req.primaryImageDataUri = pendingAiJob_.primaryDataUri;
+  req.prompt = pendingAiJob_.effectivePrompt;
+  req.sizeParam = pendingAiJob_.sizeParam;
+  aiClient_->startEdit(req);
+}
+
+void PaintingWorkspace::cancelAiRestoration() {
+  if (aiClient_ && aiClient_->isRunning()) {
+    aiClient_->cancel();
+  }
+}
+
+void PaintingWorkspace::finishAiProgressDialog() {
+  if (aiProgressDialog_) {
+    aiProgressDialog_->hide();
+    aiProgressDialog_->deleteLater();
+    aiProgressDialog_ = nullptr;
+  }
+}
+
+void PaintingWorkspace::handleAiClientFinished(
+    const QImage& restoredImage,
+    const QString& /*requestId*/) {
+  finishAiProgressDialog();
+  aiRunning_ = false;
+  if (inspector_) {
+    inspector_->setAiRunning(false);
+  }
+
+  const PreparedAiRestorationJob job = std::move(pendingAiJob_);
+  const QString targetLayerId = pendingAiTargetLayerId_;
+  pendingAiJob_ = {};
+  pendingAiTargetLayerId_.clear();
+
+  QString composeError;
+  bool committed = false;
+
+  runBusyTask(
+      QStringLiteral("AI 自动修复"),
+      QString{},
+      QStringLiteral("正在应用修复结果…"),
+      -1.0,
+      [&](const TaskProgressCallback&) {
+        const ComposedAiRestorationPatch composed =
+            composeAiRestorationPatch(job, restoredImage, &composeError);
+        if (!composed.isValid()) {
+          return;
+        }
+        committed = document_.commitAiRestoredPatch(targetLayerId, composed);
+        if (!committed) {
+          composeError = QStringLiteral("无法将 AI 修复结果应用到当前图层。");
+        }
+      });
+
+  if (committed) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+    if (inspector_) {
+      inspector_->setAiFeedbackMessage(
+          QStringLiteral("AI 修复完成，已应用到当前图层（可按 Ctrl+Z 撤销）。"), false);
+    }
+  } else {
+    emitHistoryState();
+    const QString errMsg =
+        composeError.isEmpty() ? QStringLiteral("合成 AI 修复结果失败。") : composeError;
+    if (inspector_) {
+      inspector_->setAiFeedbackMessage(errMsg, true);
+    }
+    if (isVisible()) {
+      QMessageBox::warning(this, QStringLiteral("AI 自动修复"), errMsg);
+    }
+  }
+}
+
+void PaintingWorkspace::handleAiClientFailed(const QString& errorMessage, bool cancelled) {
+  finishAiProgressDialog();
+  aiRunning_ = false;
+  pendingAiJob_ = {};
+  pendingAiTargetLayerId_.clear();
+  if (inspector_) {
+    inspector_->setAiRunning(false);
+    if (cancelled) {
+      inspector_->setAiFeedbackMessage(QStringLiteral("已取消 AI 修复任务。"), false);
+    } else {
+      inspector_->setAiFeedbackMessage(errorMessage, true);
+    }
+  }
+  emitHistoryState();
+  if (!cancelled && isVisible()) {
+    QMessageBox::warning(this, QStringLiteral("AI 自动修复失败"), errorMessage);
+  }
+}
+
 void PaintingWorkspace::moveActiveContent(int dx, int dy, bool duplicate) {
   if (isBusy()) {
     return;
@@ -1297,6 +1572,15 @@ void PaintingWorkspace::syncSpotHealingOptionsToUi() {
   }
 }
 
+void PaintingWorkspace::syncAiOptionsToUi() {
+  if (inspector_) {
+    inspector_->setAiRestorationOptions(aiOptions_);
+    inspector_->setAiApiKeyConfigured(hasApiKeyForModel(aiOptions_.modelId));
+    inspector_->setAiSelectionEvaluation(
+        document_.evaluateAiSelection(aiOptions_.contextPaddingPct, aiOptions_.modelId));
+  }
+}
+
 void PaintingWorkspace::refreshCloneSources() {
   if (!canvas_) {
     return;
@@ -1368,6 +1652,9 @@ void PaintingWorkspace::syncUiFromDocument(bool rebuildTracks) {
         hasSel ? mask->bounds() : QRect{},
         hasSel && mask->hasVisibleContour(),
         canExtract);
+    inspector_->setAiSelectionEvaluation(
+        document_.evaluateAiSelection(aiOptions_.contextPaddingPct, aiOptions_.modelId));
+    inspector_->setAiApiKeyConfigured(hasApiKeyForModel(aiOptions_.modelId));
     emit selectionActionsStateChanged(active != nullptr, hasSel, canOpenColorRange());
   }
   refreshCloneSources();

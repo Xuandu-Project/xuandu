@@ -26,6 +26,7 @@ class MainWindow : public QMainWindow {
   void registerWorkspaceFactory(WorkspaceId id, WorkspaceFactory factory);
   void openWorkspace(WorkspaceId id);
   void returnToHome();
+  void openAiSettingsDialog();
 
  private:
   void setupMenuBar();
@@ -44,6 +45,7 @@ class MainWindow : public QMainWindow {
   QAction* transformSelectFreeAction_ = nullptr;
   QAction* transformSelectDistortAction_ = nullptr;
   QAction* colorRangeAction_ = nullptr;
+  QAction* aiSettingsAction_ = nullptr;
   std::unordered_map<WorkspaceId, WorkspaceFactory> workspaceFactories_;
   std::unordered_map<WorkspaceId, QWidget*> mountedWorkspaces_;
 };

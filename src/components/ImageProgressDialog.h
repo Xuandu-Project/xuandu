@@ -6,6 +6,7 @@ class QCloseEvent;
 class QKeyEvent;
 class QLabel;
 class QProgressBar;
+class QPushButton;
 class QShowEvent;
 
 namespace xuandu {
@@ -23,6 +24,10 @@ class ImageProgressDialog : public QDialog {
       const QString& item,
       const QString& stage,
       double fraction);
+  void setCancellable(bool cancellable);
+
+ signals:
+  void cancelRequested();
 
  protected:
   void keyPressEvent(QKeyEvent* event) override;
@@ -39,6 +44,8 @@ class ImageProgressDialog : public QDialog {
   QProgressBar* progressBar_ = nullptr;
   QLabel* stageLabel_ = nullptr;
   QLabel* percentLabel_ = nullptr;
+  QPushButton* cancelButton_ = nullptr;
+  bool cancellable_ = false;
 };
 
 }  // namespace xuandu

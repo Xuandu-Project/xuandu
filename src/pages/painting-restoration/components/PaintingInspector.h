@@ -6,10 +6,12 @@
 
 #include <optional>
 
+#include "core/imaging/AiRestorationEngine.h"
 #include "pages/painting-restoration/PaintingTypes.h"
 
 namespace xuandu {
 
+class AiRestorationInspectorCard;
 class CloneStampInspectorCard;
 class LassoInspectorCard;
 class MoveInspectorCard;
@@ -37,6 +39,11 @@ class PaintingInspector : public QFrame {
   void setCloneNotice(const QString& notice);
   void setSpotHealingOptions(const SpotHealingUiOptions& options);
   void setSelectionTransformState(bool active, SelectionTransformMode mode);
+  void setAiRestorationOptions(const AiRestorationOptions& options);
+  void setAiSelectionEvaluation(const AiSelectionEvaluation& eval);
+  void setAiApiKeyConfigured(bool configured);
+  void setAiRunning(bool running);
+  void setAiFeedbackMessage(const QString& message, bool isError);
   void applyResponsiveMetrics(int panelWidth);
 
  signals:
@@ -70,6 +77,10 @@ class PaintingInspector : public QFrame {
   void spotHealingHardnessChanged(int hardness);
   void spotHealingTypeChanged(xuandu::SpotHealingType type);
   void spotHealingSampleAllChanged(bool sampleAll);
+  void aiOptionsChanged(const xuandu::AiRestorationOptions& options);
+  void aiStartRestorationRequested();
+  void aiOpenSettingsRequested();
+  void aiSelectLassoRequested();
 
  private:
   void buildUi();
@@ -83,6 +94,7 @@ class PaintingInspector : public QFrame {
   CloneStampInspectorCard* cloneCard_ = nullptr;
   LassoInspectorCard* lassoCard_ = nullptr;
   SpotHealingInspectorCard* spotHealingCard_ = nullptr;
+  AiRestorationInspectorCard* aiRestorationCard_ = nullptr;
 };
 
 }  // namespace xuandu

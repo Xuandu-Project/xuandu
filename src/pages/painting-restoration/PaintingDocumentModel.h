@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "core/imaging/AiRestorationEngine.h"
 #include "core/imaging/CloneStampEngine.h"
 #include "core/imaging/ColorRangeEngine.h"
 #include "core/imaging/ImageLoader.h"
@@ -142,6 +143,18 @@ class PaintingDocumentModel {
   bool transformPixelSelection(const std::array<QPointF, 4>& destQuad);
   bool clearSelectedPixels();
   const PaintingLayerRecord* layerViaSelection(bool cutFromSource);
+
+  // AI local-ROI automatic restoration (in-place COW patch on active layer, undoable)
+  AiSelectionEvaluation evaluateAiSelection(
+      int contextPaddingPct = 40,
+      const QString& modelId = {}) const;
+  PreparedAiRestorationJob prepareAiRestorationJob(
+      const AiRestorationOptions& options,
+      QString* outError = nullptr) const;
+  bool commitAiRestoredPatch(
+      const QString& targetLayerId,
+      const ComposedAiRestorationPatch& patch,
+      const QString& historyLabel = QStringLiteral("AI 自动修复"));
 
   // Photoshop Move Tool operations (move layer or selected pixels, Alt-duplicate, canvas alignment)
   bool moveActiveContent(int dx, int dy, bool duplicate = false);

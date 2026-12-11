@@ -27,6 +27,7 @@ enum class ToolButtonId {
   Lasso,
   CloneStamp,
   SpotHealing,
+  AiRestoration,
 };
 
 struct ToolButtonSpec {
@@ -34,7 +35,7 @@ struct ToolButtonSpec {
   const char16_t* label;
 };
 
-constexpr std::array<ToolButtonSpec, 7> kPaintingToolSpecs = {{
+constexpr std::array<ToolButtonSpec, 8> kPaintingToolSpecs = {{
     {ToolButtonId::NewLayer, u"新建图层"},
     {ToolButtonId::DuplicateLayer, u"复制图层"},
     {ToolButtonId::NewGroup, u"新建组"},
@@ -42,6 +43,7 @@ constexpr std::array<ToolButtonSpec, 7> kPaintingToolSpecs = {{
     {ToolButtonId::Lasso, u"套索工具"},
     {ToolButtonId::CloneStamp, u"仿制图章"},
     {ToolButtonId::SpotHealing, u"污点修复画笔"},
+    {ToolButtonId::AiRestoration, u"AI 自动修复"},
 }};
 
 void refreshWidgetStyle(QWidget* widget) {
@@ -188,6 +190,11 @@ void PaintingTools::buildUi() {
         spotHealingButton_ = button;
         button->setToolTip(QStringLiteral("污点修复画笔 (J)"));
         connect(button, &QPushButton::clicked, this, &PaintingTools::toggleSpotHealingRequested);
+        break;
+      case ToolButtonId::AiRestoration:
+        aiRestorationButton_ = button;
+        button->setToolTip(QStringLiteral("AI 大模型局部自动修复（框选区域后一键修复）"));
+        connect(button, &QPushButton::clicked, this, &PaintingTools::toggleAiRestorationRequested);
         break;
     }
 
@@ -375,6 +382,10 @@ void PaintingTools::updateToolButtonStates() {
   if (spotHealingButton_) {
     spotHealingButton_->setProperty("active", activeTool_ == PaintingActiveTool::SpotHealing);
     refreshWidgetStyle(spotHealingButton_);
+  }
+  if (aiRestorationButton_) {
+    aiRestorationButton_->setProperty("active", activeTool_ == PaintingActiveTool::AiRestoration);
+    refreshWidgetStyle(aiRestorationButton_);
   }
 }
 

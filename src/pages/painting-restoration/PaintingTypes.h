@@ -16,6 +16,7 @@ enum class PaintingActiveTool {
   Lasso,
   CloneStamp,
   SpotHealing,
+  AiRestoration,
 };
 
 enum class PaintingLayerKind {

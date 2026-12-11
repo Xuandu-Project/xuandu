@@ -36,6 +36,7 @@ class PaintingTools : public QFrame {
   void toggleLassoRequested();
   void toggleCloneStampRequested();
   void toggleSpotHealingRequested();
+  void toggleAiRestorationRequested();
 
  private:
   void buildUi();
@@ -55,6 +56,7 @@ class PaintingTools : public QFrame {
   QPushButton* lassoButton_ = nullptr;
   QPushButton* cloneStampButton_ = nullptr;
   QPushButton* spotHealingButton_ = nullptr;
+  QPushButton* aiRestorationButton_ = nullptr;
 };
 
 }  // namespace xuandu

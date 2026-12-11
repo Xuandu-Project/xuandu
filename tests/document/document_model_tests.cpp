@@ -493,6 +493,73 @@ void testTiledColorRangeLayerViaCopyAndCut() {
     CHECK(wideSrc->surface->overviewImage().pixelColor(16, 16).alpha() == 0);
     CHECK(wideSrc->surface->overviewImage().pixelColor(80, 16).alpha() == 255);
   }
+
+  // 5. AI local-ROI non-destructive COW merge on a tiled BigTIFF layer
+  {
+    const QString aiTiffPath = tempDir.filePath(QStringLiteral("AI局部修复分块测试.tif"));
+    CHECK(writeTestTiffRgb8(aiTiffPath, 1200, 900, true, {}));
+    QString aiErr;
+    auto aiPyr = TiledImagePyramid::openTiff(aiTiffPath, {}, &aiErr);
+    CHECK(aiPyr != nullptr);
+    auto aiSurf = ImageSurface::fromTiledPyramid(aiPyr, QStringLiteral("tif"));
+    CHECK(aiSurf != nullptr && aiSurf->isTiled());
+
+    PaintingDocumentModel aiDoc;
+    ImageLoadResult aiLoad;
+    aiLoad.sourcePath = aiTiffPath;
+    aiLoad.displayName = QStringLiteral("AI局部修复分块测试");
+    aiLoad.surface = aiSurf;
+    CHECK(aiDoc.appendImageLayers({aiLoad}) == 1);
+    const QString origId = aiDoc.activeLayer()->id;
+
+    // Select the green square (480..560, 480..560)
+    CHECK(aiDoc.applyLassoPolygon(
+        {QPointF(480, 480), QPointF(560, 480), QPointF(560, 560), QPointF(480, 560)},
+        LassoSelectionMode::Replace,
+        false,
+        0));
+    const AiSelectionEvaluation eval = aiDoc.evaluateAiSelection();
+    CHECK(eval.status == AiSelectionStatus::Ready && eval.canRun());
+
+    AiRestorationOptions opts;
+    opts.colorMatchBoundary = false;  // Disable drift shift so we verify exact repaired color
+    opts.edgeFeatherPx = 0;
+    const PreparedAiRestorationJob job = aiDoc.prepareAiRestorationJob(opts, &aiErr);
+    CHECK(job.isValid());
+
+    QImage fakeRestored(job.apiSize, QImage::Format_ARGB32_Premultiplied);
+    fakeRestored.fill(QColor(196, 158, 96, 255));  // Clean warm paper tone
+    const ComposedAiRestorationPatch patch = composeAiRestorationPatch(job, fakeRestored, &aiErr);
+    CHECK(patch.isValid());
+
+    const QColor origCenter = aiSurf->readRegion(QRect(520, 520, 1, 1)).pixelColor(0, 0);
+    const QColor origOutside = aiSurf->readRegion(QRect(32, 32, 1, 1)).pixelColor(0, 0);
+
+    // Apply AI restoration directly onto the active tiled layer (no extra layer created!)
+    CHECK(aiDoc.commitAiRestoredPatch(origId, patch));
+    CHECK(aiDoc.layerCount() == 1);
+    const PaintingLayerRecord* repairedLayer = aiDoc.activeLayer();
+    CHECK(repairedLayer != nullptr && repairedLayer->id == origId);
+    CHECK(repairedLayer->surface != nullptr && repairedLayer->surface->isTiled());
+    CHECK(!aiDoc.hasPixelSelection());
+    CHECK(aiDoc.undoLabel() == QStringLiteral("AI 自动修复"));
+
+    // Active layer now has repaired pixels inside selection and original pixels outside selection
+    const QColor newCenter =
+        repairedLayer->surface->readRegion(QRect(520, 520, 1, 1)).pixelColor(0, 0);
+    const QColor newOutside =
+        repairedLayer->surface->readRegion(QRect(32, 32, 1, 1)).pixelColor(0, 0);
+    CHECK(std::abs(newCenter.red() - 196) <= 2 && std::abs(newCenter.green() - 158) <= 2);
+    CHECK(newOutside == origOutside);
+
+    // Undo restores original pixels and selection cleanly
+    CHECK(aiDoc.undo());
+    CHECK(aiDoc.layerCount() == 1);
+    CHECK(aiDoc.hasPixelSelection());
+    const QColor restoredOrigCenter =
+        aiDoc.findLayerById(origId)->surface->readRegion(QRect(520, 520, 1, 1)).pixelColor(0, 0);
+    CHECK(restoredOrigCenter == origCenter);
+  }
 }
 
 }  // namespace

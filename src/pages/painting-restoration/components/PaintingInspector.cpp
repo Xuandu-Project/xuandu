@@ -7,6 +7,7 @@
 
 #include "app/AppStyleSheets.h"
 #include "app/AppTheme.h"
+#include "pages/painting-restoration/components/inspector/AiRestorationInspectorCard.h"
 #include "pages/painting-restoration/components/inspector/CloneStampInspectorCard.h"
 #include "pages/painting-restoration/components/inspector/LassoInspectorCard.h"
 #include "pages/painting-restoration/components/inspector/MoveInspectorCard.h"
@@ -46,6 +47,7 @@ void PaintingInspector::buildUi() {
 
   auto* body = new QWidget(scrollArea);
   body->setObjectName(QStringLiteral("inspectorBody"));
+  body->setMinimumWidth(0);
   auto* bodyLayout = new QVBoxLayout(body);
   bodyLayout->setContentsMargins(8, 8, 8, 8);
   bodyLayout->setSpacing(8);
@@ -55,6 +57,7 @@ void PaintingInspector::buildUi() {
   cloneCard_ = new CloneStampInspectorCard(body);
   lassoCard_ = new LassoInspectorCard(body);
   spotHealingCard_ = new SpotHealingInspectorCard(body);
+  aiRestorationCard_ = new AiRestorationInspectorCard(body);
 
   connect(
       selectionTransformCard_,
@@ -211,11 +214,33 @@ void PaintingInspector::buildUi() {
       this,
       &PaintingInspector::spotHealingSampleAllChanged);
 
+  connect(
+      aiRestorationCard_,
+      &AiRestorationInspectorCard::optionsChanged,
+      this,
+      &PaintingInspector::aiOptionsChanged);
+  connect(
+      aiRestorationCard_,
+      &AiRestorationInspectorCard::startRestorationRequested,
+      this,
+      &PaintingInspector::aiStartRestorationRequested);
+  connect(
+      aiRestorationCard_,
+      &AiRestorationInspectorCard::openSettingsRequested,
+      this,
+      &PaintingInspector::aiOpenSettingsRequested);
+  connect(
+      aiRestorationCard_,
+      &AiRestorationInspectorCard::selectLassoRequested,
+      this,
+      &PaintingInspector::aiSelectLassoRequested);
+
   bodyLayout->addWidget(selectionTransformCard_);
   bodyLayout->addWidget(moveCard_);
   bodyLayout->addWidget(cloneCard_);
   bodyLayout->addWidget(lassoCard_);
   bodyLayout->addWidget(spotHealingCard_);
+  bodyLayout->addWidget(aiRestorationCard_);
   bodyLayout->addStretch(1);
 
   scrollArea->setWidget(body);
@@ -295,6 +320,36 @@ void PaintingInspector::setSelectionTransformState(bool active, SelectionTransfo
   updateVisibleCards();
 }
 
+void PaintingInspector::setAiRestorationOptions(const AiRestorationOptions& options) {
+  if (aiRestorationCard_) {
+    aiRestorationCard_->setOptions(options);
+  }
+}
+
+void PaintingInspector::setAiSelectionEvaluation(const AiSelectionEvaluation& eval) {
+  if (aiRestorationCard_) {
+    aiRestorationCard_->setSelectionEvaluation(eval);
+  }
+}
+
+void PaintingInspector::setAiApiKeyConfigured(bool configured) {
+  if (aiRestorationCard_) {
+    aiRestorationCard_->setApiKeyConfigured(configured);
+  }
+}
+
+void PaintingInspector::setAiRunning(bool running) {
+  if (aiRestorationCard_) {
+    aiRestorationCard_->setRunning(running);
+  }
+}
+
+void PaintingInspector::setAiFeedbackMessage(const QString& message, bool isError) {
+  if (aiRestorationCard_) {
+    aiRestorationCard_->setFeedbackMessage(message, isError);
+  }
+}
+
 void PaintingInspector::applyResponsiveMetrics(int panelWidth) {
   setFixedWidth(panelWidth);
 }
@@ -315,6 +370,10 @@ void PaintingInspector::updateVisibleCards() {
   if (spotHealingCard_) {
     spotHealingCard_->setVisible(
         !selTransformActive_ && activeTool_ == PaintingActiveTool::SpotHealing);
+  }
+  if (aiRestorationCard_) {
+    aiRestorationCard_->setVisible(
+        !selTransformActive_ && activeTool_ == PaintingActiveTool::AiRestoration);
   }
 }
 
