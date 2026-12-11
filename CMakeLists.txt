@@ -66,6 +66,8 @@ add_library(xuandu_imaging STATIC
   src/core/imaging/AiRestorationEngine.cpp
   src/core/imaging/CloneStampEngine.h
   src/core/imaging/CloneStampEngine.cpp
+  src/core/imaging/ColorAdjustmentEngine.h
+  src/core/imaging/ColorAdjustmentEngine.cpp
   src/core/imaging/ColorManagement.h
   src/core/imaging/ColorManagement.cpp
   src/core/imaging/ColorRangeEngine.h
@@ -151,8 +153,12 @@ add_library(xuandu_app STATIC
   src/pages/painting-restoration/PaintingWorkspace.cpp
   src/pages/painting-restoration/components/ColorWheel.h
   src/pages/painting-restoration/components/ColorWheel.cpp
+  src/pages/painting-restoration/components/ColorCalibrationInfoDialog.h
+  src/pages/painting-restoration/components/ColorCalibrationInfoDialog.cpp
   src/pages/painting-restoration/components/ColorRangeDialog.h
   src/pages/painting-restoration/components/ColorRangeDialog.cpp
+  src/pages/painting-restoration/components/CurveEditorWidget.h
+  src/pages/painting-restoration/components/CurveEditorWidget.cpp
   src/pages/painting-restoration/components/PaintingInspector.h
   src/pages/painting-restoration/components/PaintingInspector.cpp
   src/pages/painting-restoration/components/inspector/InspectorCardUtils.h
@@ -169,6 +175,10 @@ add_library(xuandu_app STATIC
   src/pages/painting-restoration/components/inspector/SpotHealingInspectorCard.cpp
   src/pages/painting-restoration/components/inspector/AiRestorationInspectorCard.h
   src/pages/painting-restoration/components/inspector/AiRestorationInspectorCard.cpp
+  src/pages/painting-restoration/components/inspector/ColorCalibrationInspectorCard.h
+  src/pages/painting-restoration/components/inspector/ColorCalibrationInspectorCard.cpp
+  src/pages/painting-restoration/components/inspector/EyedropperInspectorCard.h
+  src/pages/painting-restoration/components/inspector/EyedropperInspectorCard.cpp
   src/pages/painting-restoration/components/PaintingCanvas.h
   src/pages/painting-restoration/components/PaintingCanvas.cpp
   src/pages/painting-restoration/tools/ICanvasTool.h
@@ -176,6 +186,8 @@ add_library(xuandu_app STATIC
   src/pages/painting-restoration/tools/CloneStampTool.cpp
   src/pages/painting-restoration/tools/ColorRangeTool.h
   src/pages/painting-restoration/tools/ColorRangeTool.cpp
+  src/pages/painting-restoration/tools/EyedropperTool.h
+  src/pages/painting-restoration/tools/EyedropperTool.cpp
   src/pages/painting-restoration/tools/LassoTool.h
   src/pages/painting-restoration/tools/LassoTool.cpp
   src/pages/painting-restoration/tools/MoveTool.h

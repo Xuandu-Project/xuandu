@@ -35,6 +35,7 @@
 #include "pages/painting-restoration/components/PaintingGpuSurface.h"
 #include "pages/painting-restoration/tools/CloneStampTool.h"
 #include "pages/painting-restoration/tools/ColorRangeTool.h"
+#include "pages/painting-restoration/tools/EyedropperTool.h"
 #include "pages/painting-restoration/tools/LassoTool.h"
 #include "pages/painting-restoration/tools/MoveTool.h"
 #include "pages/painting-restoration/tools/SelectionTransformTool.h"
@@ -116,7 +117,11 @@ class PaintingCanvas::CursorOverlayWidget : public QWidget {
         !needColorRange && !needSelTransform && overlay_.cloneStampActive && !overlay_.spaceOrPanning;
     const bool needSpot =
         !needColorRange && !needSelTransform && overlay_.spotHealingActive && !overlay_.spaceOrPanning;
-    if (!needColorRange && !needSelTransform && !needMove && !needLasso && !needClone && !needSpot) {
+    const bool needCalib =
+        !needColorRange && !needSelTransform &&
+        (overlay_.eyedropperActive || !overlay_.colorSamplerPins.empty());
+    if (!needColorRange && !needSelTransform && !needMove && !needLasso && !needClone && !needSpot &&
+        !needCalib) {
       return;
     }
     QPainter painter(this);
@@ -149,6 +154,10 @@ class PaintingCanvas::CursorOverlayWidget : public QWidget {
       CanvasOverlayRenderer::drawCloneCursorAndCrosshair(
           painter, artboardLocal_, zoomScale_, imageWidth_, imageHeight_, overlay_);
     }
+    if (needCalib) {
+      CanvasOverlayRenderer::drawColorCalibrationOverlay(
+          painter, artboardLocal_, imageWidth_, imageHeight_, overlay_);
+    }
   }
 
  private:
@@ -177,6 +186,7 @@ PaintingCanvas::PaintingCanvas(QWidget* parent)
   cloneStampTool_ = std::make_unique<CloneStampTool>(host);
   lassoTool_ = std::make_unique<LassoTool>(host);
   spotHealingTool_ = std::make_unique<SpotHealingTool>(host);
+  eyedropperTool_ = std::make_unique<EyedropperTool>(host);
   toolDispatchOrder_ = {
       colorRangeTool_.get(),
       selTransformTool_.get(),
@@ -184,6 +194,7 @@ PaintingCanvas::PaintingCanvas(QWidget* parent)
       cloneStampTool_.get(),
       lassoTool_.get(),
       spotHealingTool_.get(),
+      eyedropperTool_.get(),
   };
 
   cpuRefineTimer_ = new QTimer(this);
@@ -1030,6 +1041,9 @@ void PaintingCanvas::ensureViewportCache(
     const double srcH = visibleArt.height() / artboard.height * mip.height();
 
     viewportCache_ = resampleLanczos2(mip, QRectF(srcX, srcY, srcW, srcH), physW, physH);
+    if (colorAdjustmentLut_.isValid()) {
+      colorAdjustmentLut_.applyToPremulImage(viewportCache_);
+    }
     const DisplayColorLut& displayLut = systemDisplayColorLut();
     if (displayLut.isValid()) {
       displayLut.applyToPremulImage(viewportCache_);
@@ -1159,7 +1173,7 @@ void PaintingCanvas::updateMarchingAntsTimer() {
 
 bool PaintingCanvas::anyOverlayToolActive() const {
   return cloneStampTool_->isActive() || lassoTool_->isActive() || spotHealingTool_->isActive() ||
-         colorRangeTool_->isActive();
+         colorRangeTool_->isActive() || eyedropperTool_->isActive();
 }
 
 void PaintingCanvas::setSurface(std::shared_ptr<const ImageSurface> surface, bool preserveCamera) {
@@ -1429,6 +1443,35 @@ void PaintingCanvas::setColorRangePreviewImage(QImage previewImage) {
   colorRangeTool_->setPreviewImage(std::move(previewImage));
 }
 
+void PaintingCanvas::setColorAdjustmentLut(const DisplayColorLut& lut) {
+  colorAdjustmentLut_ = lut;
+  if (gpuSurface_) {
+    gpuSurface_->setAdjustmentLut(lut);
+  }
+  invalidateViewportCache();
+  update();
+}
+
+void PaintingCanvas::setEyedropperActive(bool active) {
+  eyedropperTool_->setActive(active);
+}
+
+void PaintingCanvas::setEyedropperPinMode(bool pinMode) {
+  eyedropperTool_->setPinMode(pinMode);
+}
+
+void PaintingCanvas::setColorSamplerPins(
+    std::vector<CanvasOverlayState::ColorSamplerPinVisual> pins) {
+  eyedropperTool_->setSamplerPins(std::move(pins));
+}
+
+void PaintingCanvas::setEyedropperHoverColors(
+    bool valid,
+    const QColor& beforeColor,
+    const QColor& afterColor) {
+  eyedropperTool_->setHoverColors(valid, beforeColor, afterColor);
+}
+
 void PaintingCanvas::fitToScreen() {
   if (!hasContent()) {
     return;
@@ -1531,11 +1574,16 @@ void PaintingCanvas::paintEvent(QPaintEvent* /*event*/) {
 
       const DisplayColorLut& displayLut = systemDisplayColorLut();
       auto applyLutCopy = [&](const QImage& img) -> QImage {
-        if (!displayLut.isValid() || img.isNull()) {
+        if ((!colorAdjustmentLut_.isValid() && !displayLut.isValid()) || img.isNull()) {
           return img;
         }
         QImage copy = img.copy();
-        displayLut.applyToPremulImage(copy);
+        if (colorAdjustmentLut_.isValid()) {
+          colorAdjustmentLut_.applyToPremulImage(copy);
+        }
+        if (displayLut.isValid()) {
+          displayLut.applyToPremulImage(copy);
+        }
         return copy;
       };
 
@@ -1764,6 +1812,10 @@ void PaintingCanvas::paintEvent(QPaintEvent* /*event*/) {
             painter, artboard, imageW, imageH, overlay);
         CanvasOverlayRenderer::drawCloneCursorAndCrosshair(
             painter, artboard, camera_.scale, imageW, imageH, overlay);
+        if (overlay.eyedropperActive || !overlay.colorSamplerPins.empty()) {
+          CanvasOverlayRenderer::drawColorCalibrationOverlay(
+              painter, artboard, imageW, imageH, overlay);
+        }
       }
     }
     painter.restore();

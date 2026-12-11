@@ -87,4 +87,19 @@ QByteArray makeAdobeRgb1998IccProfile();
 // Extracts a human-readable description string from a raw ICC profile payload.
 QString describeIccProfile(const QByteArray& iccProfile);
 
+// Converts an 8-bit working sRGB triple (0..255) into CMYK percentages (0.0..100.0) using
+// LittleCMS 2 with an installed system CMYK ICC profile (e.g. SWOP v2 / Coated) when available,
+// or a Photoshop SWOP-aligned GCR fallback otherwise. Thread-safe.
+void convertSrgbToCmyk(
+    std::uint8_t r,
+    std::uint8_t g,
+    std::uint8_t b,
+    double& outC,
+    double& outM,
+    double& outY,
+    double& outK);
+
+// Returns the human-readable name of the active CMYK conversion profile (ICC name or built-in SWOP).
+QString activeCmykProfileDescription();
+
 }  // namespace xuandu

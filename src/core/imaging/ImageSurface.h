@@ -15,6 +15,7 @@
 namespace xuandu {
 
 class SelectionMask;
+struct ColorAdjustmentStack;
 
 // Native in-memory display pixel budget before switching to Out-of-Core TiledImagePyramid
 // (for TIFF/BigTIFF) or stream-scaled proxy (for non-TIFF formats).
@@ -61,6 +62,12 @@ class ImageSurface {
       const QPoint& surfaceOffset,
       bool invertMask,
       bool* outAnyAffected = nullptr);
+
+  // Bakes a non-destructive ColorAdjustmentStack into a new immutable ImageSurface
+  // (works on BOTH in-memory images and out-of-core giant tiled BigTIFF pyramids).
+  static std::shared_ptr<const ImageSurface> fromColorAdjustedSurface(
+      std::shared_ptr<const ImageSurface> source,
+      const ColorAdjustmentStack& stack);
 
   // Fast incremental update: applies `patchedRegion` into `dirtyRect` and updates ONLY the
   // affected sub-rectangle of every mipmap level (or sparse COW 512x512 tiles when tiled!).

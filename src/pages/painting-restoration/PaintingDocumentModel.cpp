@@ -2038,4 +2038,362 @@ std::size_t PaintingDocumentModel::findGroupIndex(
   return state.groups.size();
 }
 
+void PaintingDocumentModel::setColorAdjustmentPreviewEnabled(bool enabled) {
+  present_.colorAdjustments.previewEnabled = enabled;
+}
+
+QString PaintingDocumentModel::addColorAdjustmentLayer(ColorAdjustmentType type) {
+  PaintingDocumentSnapshot next = present_;
+  std::unordered_set<QString> existing;
+  for (const auto& l : next.colorAdjustments.layers) {
+    existing.insert(l.name);
+  }
+  ColorAdjustmentLayer layer;
+  layer.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+  layer.type = type;
+  layer.name = makeSequentialName(colorAdjustmentTypeName(type), existing);
+  layer.enabled = true;
+  layer.opacity = 100;
+  const QString newId = layer.id;
+  next.colorAdjustments.layers.push_back(std::move(layer));
+  next.colorAdjustments.previewEnabled = true;
+  commitState(std::move(next), QStringLiteral("新建调整图层「%1」").arg(colorAdjustmentTypeName(type)));
+  return newId;
+}
+
+void PaintingDocumentModel::loadStandardCalibrationStack() {
+  PaintingDocumentSnapshot next = present_;
+  next.colorAdjustments = createStandardCalibrationStack();
+  commitState(std::move(next), QStringLiteral("新建标准校色调整组"));
+}
+
+bool PaintingDocumentModel::replaceColorAdjustmentStack(
+    ColorAdjustmentStack stack,
+    const QString& historyLabel) {
+  if (present_.colorAdjustments == stack) {
+    return false;
+  }
+  PaintingDocumentSnapshot next = present_;
+  next.colorAdjustments = std::move(stack);
+  commitState(std::move(next), historyLabel);
+  return true;
+}
+
+bool PaintingDocumentModel::previewColorAdjustmentLayer(const ColorAdjustmentLayer& updatedLayer) {
+  for (auto& layer : present_.colorAdjustments.layers) {
+    if (layer.id == updatedLayer.id) {
+      if (layer == updatedLayer) {
+        return false;
+      }
+      layer = updatedLayer;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool PaintingDocumentModel::commitColorAdjustmentLayer(
+    const ColorAdjustmentLayer& beforeLayer,
+    const ColorAdjustmentLayer& afterLayer,
+    const QString& historyLabel) {
+  if (beforeLayer == afterLayer) {
+    return false;
+  }
+  bool found = false;
+  PaintingDocumentSnapshot beforeState = present_;
+  for (auto& layer : beforeState.colorAdjustments.layers) {
+    if (layer.id == beforeLayer.id) {
+      layer = beforeLayer;
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    return false;
+  }
+  PaintingDocumentSnapshot nextState = present_;
+  for (auto& layer : nextState.colorAdjustments.layers) {
+    if (layer.id == afterLayer.id) {
+      layer = afterLayer;
+      break;
+    }
+  }
+  undoStack_.push_back({historyLabel, std::move(beforeState)});
+  if (undoStack_.size() > maxHistoryDepth()) {
+    undoStack_.erase(undoStack_.begin());
+  }
+  present_ = std::move(nextState);
+  redoStack_.clear();
+  return true;
+}
+
+bool PaintingDocumentModel::setColorAdjustmentLayerEnabled(const QString& layerId, bool enabled) {
+  PaintingDocumentSnapshot next = present_;
+  bool changed = false;
+  for (auto& layer : next.colorAdjustments.layers) {
+    if (layer.id == layerId) {
+      if (layer.enabled == enabled) {
+        return false;
+      }
+      layer.enabled = enabled;
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) {
+    return false;
+  }
+  commitState(std::move(next), enabled ? QStringLiteral("显示调整图层") : QStringLiteral("隐藏调整图层"));
+  return true;
+}
+
+bool PaintingDocumentModel::moveColorAdjustmentLayer(const QString& layerId, int delta) {
+  if (delta == 0) {
+    return false;
+  }
+  PaintingDocumentSnapshot next = present_;
+  auto& vec = next.colorAdjustments.layers;
+  for (std::size_t i = 0; i < vec.size(); ++i) {
+    if (vec[i].id == layerId) {
+      const int target = static_cast<int>(i) + delta;
+      if (target < 0 || target >= static_cast<int>(vec.size())) {
+        return false;
+      }
+      std::swap(vec[i], vec[static_cast<std::size_t>(target)]);
+      commitState(std::move(next), QStringLiteral("调整校色图层顺序"));
+      return true;
+    }
+  }
+  return false;
+}
+
+bool PaintingDocumentModel::removeColorAdjustmentLayer(const QString& layerId) {
+  PaintingDocumentSnapshot next = present_;
+  auto& vec = next.colorAdjustments.layers;
+  const auto it = std::find_if(vec.begin(), vec.end(), [&](const ColorAdjustmentLayer& l) {
+    return l.id == layerId;
+  });
+  if (it == vec.end()) {
+    return false;
+  }
+  vec.erase(it);
+  commitState(std::move(next), QStringLiteral("删除调整图层"));
+  return true;
+}
+
+bool PaintingDocumentModel::clearColorAdjustments() {
+  if (present_.colorAdjustments.layers.empty()) {
+    return false;
+  }
+  PaintingDocumentSnapshot next = present_;
+  next.colorAdjustments.layers.clear();
+  next.colorAdjustments.previewEnabled = true;
+  commitState(std::move(next), QStringLiteral("清空调整图层"));
+  return true;
+}
+
+bool PaintingDocumentModel::bakeColorAdjustmentsToActiveLayer() {
+  if (!present_.colorAdjustments.hasActiveEffect()) {
+    return false;
+  }
+  const PaintingLayerRecord* active = activeLayer();
+  if (!active || active->kind != PaintingLayerKind::Image || !active->surface ||
+      !active->surface->isValid()) {
+    return false;
+  }
+
+  auto adjustedSurface =
+      ImageSurface::fromColorAdjustedSurface(active->surface, present_.colorAdjustments);
+  if (!adjustedSurface || !adjustedSurface->isValid()) {
+    return false;
+  }
+
+  PaintingDocumentSnapshot next = present_;
+  bool updated = false;
+  for (auto& group : next.groups) {
+    for (auto& layer : group.layers) {
+      if (layer.id == active->id) {
+        layer.surface = std::move(adjustedSurface);
+        updated = true;
+        break;
+      }
+    }
+    if (updated) {
+      break;
+    }
+  }
+  if (!updated) {
+    return false;
+  }
+  next.colorAdjustments.layers.clear();
+  next.colorAdjustments.previewEnabled = true;
+  commitState(std::move(next), QStringLiteral("应用手动校色"));
+  return true;
+}
+
+QColor PaintingDocumentModel::sampleRawCanvasColor(
+    const QPointF& canvasPos,
+    EyedropperSampleSize sampleSize) const {
+  const PaintingLayerRecord* active = activeLayer();
+  if (!active || active->kind != PaintingLayerKind::Image || !active->surface ||
+      !active->surface->isValid()) {
+    return {};
+  }
+
+  const int surfW = active->surface->displayWidth();
+  const int surfH = active->surface->displayHeight();
+  if (surfW <= 0 || surfH <= 0) {
+    return {};
+  }
+
+  const int cx = static_cast<int>(std::floor(canvasPos.x())) - active->offsetX;
+  const int cy = static_cast<int>(std::floor(canvasPos.y())) - active->offsetY;
+  if (cx < 0 || cy < 0 || cx >= surfW || cy >= surfH) {
+    return {};
+  }
+
+  const int kernel = std::max(1, static_cast<int>(sampleSize));
+  const int half = kernel / 2;
+  const QRect region =
+      QRect(cx - half, cy - half, kernel, kernel).intersected(QRect(0, 0, surfW, surfH));
+  if (region.isEmpty()) {
+    return {};
+  }
+
+  const QImage patch = active->surface->readRegion(region);
+  if (patch.isNull()) {
+    return {};
+  }
+  const QImage premul = (patch.format() == QImage::Format_ARGB32_Premultiplied)
+                            ? patch
+                            : patch.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+
+  double sumR = 0.0;
+  double sumG = 0.0;
+  double sumB = 0.0;
+  double sumWeight = 0.0;
+  for (int y = 0; y < premul.height(); ++y) {
+    const auto* row = reinterpret_cast<const QRgb*>(premul.constScanLine(y));
+    for (int x = 0; x < premul.width(); ++x) {
+      const QRgb px = row[x];
+      const int a = qAlpha(px);
+      if (a <= 0) {
+        continue;
+      }
+      const double w = static_cast<double>(a) / 255.0;
+      const double r = std::min(255.0, static_cast<double>(qRed(px)) * 255.0 / a);
+      const double g = std::min(255.0, static_cast<double>(qGreen(px)) * 255.0 / a);
+      const double b = std::min(255.0, static_cast<double>(qBlue(px)) * 255.0 / a);
+      sumR += r * w;
+      sumG += g * w;
+      sumB += b * w;
+      sumWeight += w;
+    }
+  }
+  if (sumWeight <= 1e-6) {
+    return {};
+  }
+  return QColor(
+      std::clamp(static_cast<int>(std::lround(sumR / sumWeight)), 0, 255),
+      std::clamp(static_cast<int>(std::lround(sumG / sumWeight)), 0, 255),
+      std::clamp(static_cast<int>(std::lround(sumB / sumWeight)), 0, 255),
+      255);
+}
+
+SampledColorReading PaintingDocumentModel::sampleCanvasReading(
+    const QPointF& canvasPos,
+    EyedropperSampleSize sampleSize,
+    const ColorSamplerPoint* target,
+    double tolerancePct) const {
+  const QColor raw = sampleRawCanvasColor(canvasPos, sampleSize);
+  if (!raw.isValid()) {
+    return {};
+  }
+  return evaluateSampledColorReading(raw, canvasPos, present_.colorAdjustments, target, tolerancePct);
+}
+
+std::array<int, 256> PaintingDocumentModel::computeActiveLayerHistogram() const {
+  const PaintingLayerRecord* active = activeLayer();
+  if (!active || active->kind != PaintingLayerKind::Image || !active->surface ||
+      !active->surface->isValid()) {
+    return {};
+  }
+  // Uses overview image for tiled BigTIFFs or fullImage for standard images -> always fast (< 3ms)!
+  const QImage& img = active->surface->isTiled() ? active->surface->overviewImage()
+                                                 : active->surface->fullImage();
+  return computeLuminanceHistogram(img);
+}
+
+int PaintingDocumentModel::addColorSampler(const QPointF& canvasPos) {
+  constexpr int kMaxSamplers = 8;
+  if (static_cast<int>(colorSamplers_.size()) >= kMaxSamplers) {
+    return -1;
+  }
+  int nextIndex = 1;
+  std::unordered_set<int> used;
+  for (const auto& s : colorSamplers_) {
+    used.insert(s.index);
+  }
+  while (used.count(nextIndex) > 0) {
+    ++nextIndex;
+  }
+  ColorSamplerPoint pt;
+  pt.index = nextIndex;
+  const QChar letter = QChar(QLatin1Char('a').unicode() + ((nextIndex - 1) % 26));
+  pt.label = QStringLiteral("色卡 %1").arg(letter);
+  pt.imagePos = canvasPos;
+  colorSamplers_.push_back(std::move(pt));
+  std::sort(colorSamplers_.begin(), colorSamplers_.end(), [](const ColorSamplerPoint& a, const ColorSamplerPoint& b) {
+    return a.index < b.index;
+  });
+  return nextIndex;
+}
+
+bool PaintingDocumentModel::moveColorSampler(int index, const QPointF& canvasPos) {
+  for (auto& pt : colorSamplers_) {
+    if (pt.index == index) {
+      pt.imagePos = canvasPos;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool PaintingDocumentModel::updateColorSamplerTarget(
+    int index,
+    const QString& label,
+    bool hasTarget,
+    const CmykColor& targetCmyk,
+    const HsbColor& targetHsb,
+    const QColor& displayColor) {
+  for (auto& pt : colorSamplers_) {
+    if (pt.index == index) {
+      if (!label.trimmed().isEmpty()) {
+        pt.label = label.trimmed();
+      }
+      pt.hasTarget = hasTarget;
+      pt.targetCmyk = targetCmyk;
+      pt.targetHsb = targetHsb;
+      pt.targetDisplayColor = displayColor.isValid() ? displayColor : hsbToRgb(targetHsb);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool PaintingDocumentModel::removeColorSampler(int index) {
+  const auto it = std::find_if(colorSamplers_.begin(), colorSamplers_.end(), [&](const ColorSamplerPoint& p) {
+    return p.index == index;
+  });
+  if (it == colorSamplers_.end()) {
+    return false;
+  }
+  colorSamplers_.erase(it);
+  return true;
+}
+
+void PaintingDocumentModel::clearColorSamplers() {
+  colorSamplers_.clear();
+}
+
 }  // namespace xuandu

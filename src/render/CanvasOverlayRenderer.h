@@ -74,6 +74,21 @@ struct CanvasOverlayState {
   int selTransformActiveHandle = -1;
   bool selTransformDragging = false;
   QString selTransformHudText;
+
+  // Manual Color Calibration Eyedropper & Color Sampler pin overlay state
+  struct ColorSamplerPinVisual {
+    int index = 1;
+    QPointF imagePos;
+    bool selected = false;
+    bool withinTolerance = false;
+    bool hasTarget = false;
+  };
+  bool eyedropperActive = false;
+  bool eyedropperPinMode = false;
+  bool eyedropperHoverValid = false;
+  QColor eyedropperBeforeColor;
+  QColor eyedropperAfterColor;
+  std::vector<ColorSamplerPinVisual> colorSamplerPins;
 };
 
 // Pure 2D QPainter overlay renderer shared by BOTH the OpenGL cursor overlay and CPU fallback.
@@ -119,6 +134,12 @@ class CanvasOverlayRenderer {
       int imageHeight,
       const CanvasOverlayState& overlay);
   static void drawSelectionTransformOverlay(
+      QPainter& painter,
+      const ArtboardRect& artboard,
+      int imageWidth,
+      int imageHeight,
+      const CanvasOverlayState& overlay);
+  static void drawColorCalibrationOverlay(
       QPainter& painter,
       const ArtboardRect& artboard,
       int imageWidth,

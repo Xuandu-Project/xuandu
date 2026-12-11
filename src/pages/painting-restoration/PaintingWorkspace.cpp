@@ -1,8 +1,11 @@
 #include "pages/painting-restoration/PaintingWorkspace.h"
 
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeySequence>
 #include <QMessageBox>
 #include <QMetaObject>
@@ -17,6 +20,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 
 #include "app/AppTheme.h"
@@ -27,6 +31,7 @@
 #include "core/config/AiSettings.h"
 #include "core/imaging/CloneStampEngine.h"
 #include "pages/painting-restoration/PaintingLayoutMetrics.h"
+#include "pages/painting-restoration/components/ColorCalibrationInfoDialog.h"
 #include "pages/painting-restoration/components/ColorRangeDialog.h"
 #include "pages/painting-restoration/components/LayerTrackPanel.h"
 #include "pages/painting-restoration/components/PaintingCanvas.h"
@@ -204,6 +209,12 @@ void PaintingWorkspace::buildUi() {
   });
   connect(tools_, &PaintingTools::toggleAiRestorationRequested, this, [this]() {
     toggleTool(PaintingActiveTool::AiRestoration);
+  });
+  connect(tools_, &PaintingTools::toggleColorCalibrationRequested, this, [this]() {
+    toggleTool(PaintingActiveTool::ColorCalibration);
+  });
+  connect(tools_, &PaintingTools::toggleEyedropperRequested, this, [this]() {
+    toggleTool(PaintingActiveTool::Eyedropper);
   });
 
   // Wire Inspector Move Tool options & canvas alignment -> Canvas / Document
@@ -419,6 +430,162 @@ void PaintingWorkspace::buildUi() {
     setActiveTool(PaintingActiveTool::Lasso);
   });
 
+  // Wire Manual Color Calibration & Eyedropper Inspector -> Document / Canvas / Info Panel
+  connect(inspector_, &PaintingInspector::calibPreviewEnabledChanged, this, [this](bool enabled) {
+    document_.setColorAdjustmentPreviewEnabled(enabled);
+    refreshColorCalibrationLutAndSamplers();
+  });
+  connect(
+      inspector_,
+      &PaintingInspector::calibAddLayerRequested,
+      this,
+      [this](ColorAdjustmentType type) {
+        const QString newId = document_.addColorAdjustmentLayer(type);
+        syncColorCalibrationUi(newId);
+        refreshColorCalibrationLutAndSamplers();
+        emitHistoryState();
+      });
+  connect(inspector_, &PaintingInspector::calibCreateStandardStackRequested, this, [this]() {
+    document_.loadStandardCalibrationStack();
+    syncColorCalibrationUi();
+    refreshColorCalibrationLutAndSamplers();
+    emitHistoryState();
+  });
+  connect(
+      inspector_,
+      &PaintingInspector::calibLayerPreviewed,
+      this,
+      [this](const ColorAdjustmentLayer& layer) {
+        if (document_.previewColorAdjustmentLayer(layer)) {
+          refreshColorCalibrationLutAndSamplers();
+        }
+      });
+  connect(
+      inspector_,
+      &PaintingInspector::calibLayerCommitted,
+      this,
+      [this](
+          const ColorAdjustmentLayer& beforeLayer,
+          const ColorAdjustmentLayer& afterLayer,
+          const QString& historyLabel) {
+        if (document_.commitColorAdjustmentLayer(beforeLayer, afterLayer, historyLabel)) {
+          refreshColorCalibrationLutAndSamplers();
+          emitHistoryState();
+        }
+      });
+  connect(
+      inspector_,
+      &PaintingInspector::calibLayerEnabledChanged,
+      this,
+      [this](const QString& layerId, bool enabled) {
+        if (document_.setColorAdjustmentLayerEnabled(layerId, enabled)) {
+          syncColorCalibrationUi(layerId);
+          refreshColorCalibrationLutAndSamplers();
+          emitHistoryState();
+        }
+      });
+  connect(
+      inspector_,
+      &PaintingInspector::calibLayerMoveRequested,
+      this,
+      [this](const QString& layerId, int delta) {
+        if (document_.moveColorAdjustmentLayer(layerId, delta)) {
+          syncColorCalibrationUi(layerId);
+          refreshColorCalibrationLutAndSamplers();
+          emitHistoryState();
+        }
+      });
+  connect(
+      inspector_,
+      &PaintingInspector::calibLayerDeleteRequested,
+      this,
+      [this](const QString& layerId) {
+        if (document_.removeColorAdjustmentLayer(layerId)) {
+          syncColorCalibrationUi();
+          refreshColorCalibrationLutAndSamplers();
+          emitHistoryState();
+        }
+      });
+  connect(inspector_, &PaintingInspector::calibClearAllRequested, this, [this]() {
+    if (document_.clearColorAdjustments()) {
+      syncColorCalibrationUi();
+      refreshColorCalibrationLutAndSamplers();
+      emitHistoryState();
+    }
+  });
+  connect(
+      inspector_,
+      &PaintingInspector::calibBakeRequested,
+      this,
+      &PaintingWorkspace::bakeColorAdjustments);
+  connect(
+      inspector_,
+      &PaintingInspector::calibSavePresetRequested,
+      this,
+      &PaintingWorkspace::saveColorCalibrationPreset);
+  connect(
+      inspector_,
+      &PaintingInspector::calibLoadPresetRequested,
+      this,
+      &PaintingWorkspace::loadColorCalibrationPreset);
+  connect(
+      inspector_,
+      &PaintingInspector::calibOpenInfoPanelRequested,
+      this,
+      &PaintingWorkspace::openColorCalibrationInfoPanel);
+  connect(inspector_, &PaintingInspector::eyedropperPinModeChanged, this, [this](bool pinMode) {
+    eyedropperPinMode_ = pinMode;
+    if (canvas_) {
+      canvas_->setEyedropperPinMode(pinMode);
+    }
+    if (inspector_) {
+      inspector_->setEyedropperPinMode(pinMode);
+    }
+    if (colorCalibrationInfoDialog_) {
+      colorCalibrationInfoDialog_->setPinModeActive(pinMode);
+    }
+  });
+  connect(
+      inspector_,
+      &PaintingInspector::eyedropperSampleSizeChanged,
+      this,
+      [this](EyedropperSampleSize sz) {
+        eyedropperSampleSize_ = sz;
+        if (inspector_) {
+          inspector_->setEyedropperSampleSize(sz);
+        }
+        if (colorCalibrationInfoDialog_) {
+          colorCalibrationInfoDialog_->setSampleSize(sz);
+        }
+        refreshColorCalibrationLutAndSamplers();
+      });
+  connect(inspector_, &PaintingInspector::eyedropperClearPinsRequested, this, [this]() {
+    document_.clearColorSamplers();
+    refreshColorCalibrationLutAndSamplers();
+  });
+
+  // Wire Canvas Eyedropper & Color Sampler pin interactions
+  connect(
+      canvas_,
+      &PaintingCanvas::eyedropperHovered,
+      this,
+      &PaintingWorkspace::handleEyedropperHovered);
+  connect(
+      canvas_,
+      &PaintingCanvas::eyedropperClicked,
+      this,
+      &PaintingWorkspace::handleEyedropperClicked);
+  connect(
+      canvas_,
+      &PaintingCanvas::colorSamplerPinMoved,
+      this,
+      &PaintingWorkspace::handleColorSamplerPinMoved);
+  connect(
+      canvas_,
+      &PaintingCanvas::colorSamplerPinRemoved,
+      this,
+      &PaintingWorkspace::handleColorSamplerPinRemoved);
+
   // Wire Inspector Clone Stamp options -> Canvas
   connect(inspector_, &PaintingInspector::cloneSizeChanged, this, [this](int sizePx) {
     cloneOptions_.sizePx = clampCloneBrushSize(sizePx);
@@ -582,6 +749,12 @@ void PaintingWorkspace::setupShortcuts() {
     toggleTool(PaintingActiveTool::SpotHealing);
   });
 
+  auto* eyedropperShortcut = new QShortcut(QKeySequence(Qt::Key_I), this);
+  eyedropperShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(eyedropperShortcut, &QShortcut::activated, this, [this]() {
+    toggleTool(PaintingActiveTool::Eyedropper);
+  });
+
   auto* brushSmallerShortcut = new QShortcut(QKeySequence(Qt::Key_BracketLeft), this);
   brushSmallerShortcut->setContext(Qt::WidgetWithChildrenShortcut);
   connect(brushSmallerShortcut, &QShortcut::activated, this, [this]() {
@@ -675,10 +848,14 @@ void PaintingWorkspace::setActiveTool(PaintingActiveTool tool) {
     const bool lassoActive =
         (tool == PaintingActiveTool::Lasso || tool == PaintingActiveTool::AiRestoration);
     const bool spotActive = (tool == PaintingActiveTool::SpotHealing);
+    const bool eyedropperActive =
+        (tool == PaintingActiveTool::Eyedropper || tool == PaintingActiveTool::ColorCalibration);
     canvas_->setMoveActive(moveActive);
     canvas_->setCloneStampActive(cloneActive);
     canvas_->setLassoActive(lassoActive);
     canvas_->setSpotHealingActive(spotActive);
+    canvas_->setEyedropperActive(eyedropperActive);
+    canvas_->setEyedropperPinMode(eyedropperPinMode_);
     if (cloneActive || spotActive) {
       refreshCloneSources();
     }
@@ -686,6 +863,11 @@ void PaintingWorkspace::setActiveTool(PaintingActiveTool tool) {
   if (tool == PaintingActiveTool::AiRestoration) {
     refreshAiSettingsState();
   }
+  if (tool == PaintingActiveTool::ColorCalibration || tool == PaintingActiveTool::Eyedropper) {
+    syncColorCalibrationUi();
+    refreshColorCalibrationLutAndSamplers();
+  }
+  applyResponsiveLayout(width(), height());
 }
 
 bool PaintingWorkspace::runBusyTask(
@@ -1657,6 +1839,8 @@ void PaintingWorkspace::syncUiFromDocument(bool rebuildTracks) {
     inspector_->setAiApiKeyConfigured(hasApiKeyForModel(aiOptions_.modelId));
     emit selectionActionsStateChanged(active != nullptr, hasSel, canOpenColorRange());
   }
+  syncColorCalibrationUi();
+  refreshColorCalibrationLutAndSamplers();
   refreshCloneSources();
 }
 
@@ -1715,7 +1899,11 @@ void PaintingWorkspace::applyResponsiveLayout(int viewportWidth, int viewportHei
   const PaintingLayoutMetrics metrics = computePaintingLayoutMetrics(viewportWidth, viewportHeight);
 
   if (inspector_) {
-    inspector_->applyResponsiveMetrics(metrics.inspectorWidth);
+    const int inspectorW =
+        (activeTool_ == PaintingActiveTool::ColorCalibration)
+            ? std::clamp(static_cast<int>(std::lround(viewportWidth * 0.24)), 272, 332)
+            : metrics.inspectorWidth;
+    inspector_->applyResponsiveMetrics(inspectorW);
   }
   if (tools_) {
     tools_->applyResponsiveMetrics(metrics.toolsWidth, metrics.backButtonMinHeight);
@@ -1764,6 +1952,287 @@ void PaintingWorkspace::handleSplitterMoved(int /*pos*/, int /*index*/) {
 void PaintingWorkspace::resetTrackPanelHeight() {
   customTrackHeight_.reset();
   applyResponsiveLayout(width(), height());
+}
+
+void PaintingWorkspace::openColorCalibrationInfoPanel() {
+  if (!colorCalibrationInfoDialog_) {
+    colorCalibrationInfoDialog_ = new ColorCalibrationInfoDialog(this);
+    connect(
+        colorCalibrationInfoDialog_,
+        &ColorCalibrationInfoDialog::sampleSizeChanged,
+        this,
+        [this](EyedropperSampleSize sz) {
+          eyedropperSampleSize_ = sz;
+          if (inspector_) {
+            inspector_->setEyedropperSampleSize(sz);
+          }
+          refreshColorCalibrationLutAndSamplers();
+        });
+    connect(
+        colorCalibrationInfoDialog_,
+        &ColorCalibrationInfoDialog::tolerancePctChanged,
+        this,
+        [this](double tol) {
+          colorTolerancePct_ = tol;
+          refreshColorCalibrationLutAndSamplers();
+        });
+    connect(
+        colorCalibrationInfoDialog_,
+        &ColorCalibrationInfoDialog::togglePinModeRequested,
+        this,
+        [this](bool pinMode) {
+          eyedropperPinMode_ = pinMode;
+          if (activeTool_ != PaintingActiveTool::ColorCalibration &&
+              activeTool_ != PaintingActiveTool::Eyedropper && pinMode) {
+            setActiveTool(PaintingActiveTool::Eyedropper);
+          }
+          if (canvas_) {
+            canvas_->setEyedropperPinMode(pinMode);
+          }
+          if (inspector_) {
+            inspector_->setEyedropperPinMode(pinMode);
+          }
+        });
+    connect(
+        colorCalibrationInfoDialog_,
+        &ColorCalibrationInfoDialog::samplerTargetUpdated,
+        this,
+        [this](
+            int index,
+            const QString& label,
+            bool hasTarget,
+            const CmykColor& targetCmyk,
+            const HsbColor& targetHsb,
+            const QColor& displayColor) {
+          if (document_.updateColorSamplerTarget(
+                  index, label, hasTarget, targetCmyk, targetHsb, displayColor)) {
+            refreshColorCalibrationLutAndSamplers();
+          }
+        });
+    connect(
+        colorCalibrationInfoDialog_,
+        &ColorCalibrationInfoDialog::removeSamplerRequested,
+        this,
+        &PaintingWorkspace::handleColorSamplerPinRemoved);
+    connect(colorCalibrationInfoDialog_, &ColorCalibrationInfoDialog::clearSamplersRequested, this, [this]() {
+      document_.clearColorSamplers();
+      refreshColorCalibrationLutAndSamplers();
+    });
+  }
+  colorCalibrationInfoDialog_->setSampleSize(eyedropperSampleSize_);
+  colorCalibrationInfoDialog_->setTolerancePct(colorTolerancePct_);
+  colorCalibrationInfoDialog_->setPinModeActive(eyedropperPinMode_);
+  refreshColorCalibrationLutAndSamplers();
+  colorCalibrationInfoDialog_->show();
+  colorCalibrationInfoDialog_->raise();
+  colorCalibrationInfoDialog_->activateWindow();
+}
+
+void PaintingWorkspace::bakeColorAdjustments() {
+  if (isBusy() || !document_.colorAdjustments().hasActiveEffect()) {
+    return;
+  }
+  bool baked = false;
+  runBusyTask(
+      QStringLiteral("应用手动校色"),
+      QStringLiteral("合并非破坏性调整图层到当前图层"),
+      QStringLiteral("正在应用校色参数…"),
+      -1.0,
+      [&](const auto& report) {
+        report(QStringLiteral("正在将调整图层写入当前图层…"), 0.5);
+        baked = document_.bakeColorAdjustmentsToActiveLayer();
+        report(QStringLiteral("完成"), 1.0);
+      });
+  if (baked) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::saveColorCalibrationPreset() {
+  if (document_.colorAdjustments().layers.empty()) {
+    QMessageBox::information(
+        this, QStringLiteral("保存校色预设"), QStringLiteral("当前没有可保存的调整图层。"));
+    return;
+  }
+  const QString path = QFileDialog::getSaveFileName(
+      this,
+      QStringLiteral("保存手动校色预设"),
+      lastOpenDirectory_.isEmpty() ? QStringLiteral("color_calibration_preset.json")
+                                   : lastOpenDirectory_ + QStringLiteral("/color_calibration_preset.json"),
+      QStringLiteral("校色预设文件 (*.json)"));
+  if (path.isEmpty()) {
+    return;
+  }
+  QFile file(path);
+  if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QMessageBox::warning(
+        this, QStringLiteral("保存失败"), QStringLiteral("无法写入预设文件：%1").arg(file.errorString()));
+    return;
+  }
+  const QJsonDocument doc(serializeColorAdjustmentStack(document_.colorAdjustments()));
+  file.write(doc.toJson(QJsonDocument::Indented));
+}
+
+void PaintingWorkspace::loadColorCalibrationPreset() {
+  const QString path = QFileDialog::getOpenFileName(
+      this,
+      QStringLiteral("加载手动校色预设"),
+      lastOpenDirectory_,
+      QStringLiteral("校色预设文件 (*.json)"));
+  if (path.isEmpty()) {
+    return;
+  }
+  QFile file(path);
+  if (!file.open(QIODevice::ReadOnly)) {
+    QMessageBox::warning(
+        this, QStringLiteral("加载失败"), QStringLiteral("无法读取预设文件：%1").arg(file.errorString()));
+    return;
+  }
+  QJsonParseError parseErr;
+  const QJsonDocument doc = QJsonDocument::fromJson(file.readAll(), &parseErr);
+  if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+    QMessageBox::warning(
+        this, QStringLiteral("加载失败"), QStringLiteral("预设文件 JSON 格式无效：%1").arg(parseErr.errorString()));
+    return;
+  }
+  ColorAdjustmentStack loaded;
+  QString err;
+  if (!deserializeColorAdjustmentStack(doc.object(), loaded, &err)) {
+    QMessageBox::warning(this, QStringLiteral("加载失败"), err);
+    return;
+  }
+  if (document_.replaceColorAdjustmentStack(std::move(loaded), QStringLiteral("加载校色预设"))) {
+    syncColorCalibrationUi();
+    refreshColorCalibrationLutAndSamplers();
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::syncColorCalibrationUi(const QString& preferSelectLayerId) {
+  if (!inspector_) {
+    return;
+  }
+  const PaintingLayerRecord* active = document_.activeLayer();
+  const bool hasImg = active != nullptr && active->kind == PaintingLayerKind::Image &&
+                      active->surface != nullptr && active->surface->isValid();
+  inspector_->setColorCalibrationHasImage(hasImg);
+  inspector_->setColorAdjustmentStack(document_.colorAdjustments(), preferSelectLayerId);
+  inspector_->setColorCalibrationHistogram(
+      hasImg ? document_.computeActiveLayerHistogram() : std::array<int, 256>{});
+  inspector_->setEyedropperPinMode(eyedropperPinMode_);
+  inspector_->setEyedropperSampleSize(eyedropperSampleSize_);
+  inspector_->setEyedropperPinCount(static_cast<int>(document_.colorSamplers().size()));
+}
+
+void PaintingWorkspace::refreshColorCalibrationLutAndSamplers() {
+  const DisplayColorLut lut = buildColorAdjustmentLut(document_.colorAdjustments());
+  if (canvas_) {
+    canvas_->setColorAdjustmentLut(lut);
+  }
+
+  std::vector<ColorCalibrationInfoDialog::SamplerRowData> dialogRows;
+  std::vector<CanvasOverlayState::ColorSamplerPinVisual> canvasPins;
+  const auto& samplers = document_.colorSamplers();
+  dialogRows.reserve(samplers.size());
+  canvasPins.reserve(samplers.size());
+
+  for (const ColorSamplerPoint& pt : samplers) {
+    const SampledColorReading reading = document_.sampleCanvasReading(
+        pt.imagePos, eyedropperSampleSize_, &pt, colorTolerancePct_);
+    dialogRows.push_back({pt, reading});
+    CanvasOverlayState::ColorSamplerPinVisual vis;
+    vis.index = pt.index;
+    vis.imagePos = pt.imagePos;
+    vis.hasTarget = pt.hasTarget;
+    vis.withinTolerance = reading.valid && reading.withinTolerance;
+    canvasPins.push_back(vis);
+  }
+
+  if (canvas_) {
+    canvas_->setColorSamplerPins(std::move(canvasPins));
+  }
+  if (inspector_) {
+    inspector_->setEyedropperPinCount(static_cast<int>(samplers.size()));
+  }
+  if (colorCalibrationInfoDialog_) {
+    colorCalibrationInfoDialog_->setSamplers(dialogRows);
+  }
+  if (lastEyedropperHoverImg_.has_value()) {
+    const SampledColorReading live =
+        document_.sampleCanvasReading(*lastEyedropperHoverImg_, eyedropperSampleSize_);
+    if (live.valid) {
+      if (inspector_) {
+        inspector_->setEyedropperLiveReading(live);
+      }
+      if (colorCalibrationInfoDialog_) {
+        colorCalibrationInfoDialog_->setLiveReading(live);
+      }
+      if (canvas_) {
+        canvas_->setEyedropperHoverColors(true, live.beforeRgb, live.afterRgb);
+      }
+    }
+  }
+}
+
+void PaintingWorkspace::handleEyedropperHovered(const QPointF& imagePoint) {
+  lastEyedropperHoverImg_ = imagePoint;
+  const SampledColorReading reading =
+      document_.sampleCanvasReading(imagePoint, eyedropperSampleSize_);
+  if (canvas_) {
+    canvas_->setEyedropperHoverColors(reading.valid, reading.beforeRgb, reading.afterRgb);
+  }
+  if (reading.valid) {
+    if (inspector_) {
+      inspector_->setEyedropperLiveReading(reading);
+    }
+    if (colorCalibrationInfoDialog_) {
+      colorCalibrationInfoDialog_->setLiveReading(reading);
+    }
+  }
+}
+
+void PaintingWorkspace::handleEyedropperClicked(const QPointF& imagePoint, bool dropPin) {
+  lastEyedropperHoverImg_ = imagePoint;
+  if (dropPin) {
+    const int newIdx = document_.addColorSampler(imagePoint);
+    if (newIdx > 0) {
+      refreshColorCalibrationLutAndSamplers();
+      if (!colorCalibrationInfoDialog_ || !colorCalibrationInfoDialog_->isVisible()) {
+        openColorCalibrationInfoPanel();
+      }
+    }
+    return;
+  }
+
+  const SampledColorReading reading =
+      document_.sampleCanvasReading(imagePoint, eyedropperSampleSize_);
+  if (reading.valid) {
+    if (tools_) {
+      tools_->setSelectedColor(reading.afterRgb);
+    }
+    if (inspector_) {
+      inspector_->setEyedropperLiveReading(reading);
+    }
+    if (colorCalibrationInfoDialog_) {
+      colorCalibrationInfoDialog_->setLiveReading(reading);
+    }
+    if (canvas_) {
+      canvas_->setEyedropperHoverColors(true, reading.beforeRgb, reading.afterRgb);
+    }
+  }
+}
+
+void PaintingWorkspace::handleColorSamplerPinMoved(int pinIndex, const QPointF& imagePoint) {
+  if (document_.moveColorSampler(pinIndex, imagePoint)) {
+    refreshColorCalibrationLutAndSamplers();
+  }
+}
+
+void PaintingWorkspace::handleColorSamplerPinRemoved(int pinIndex) {
+  if (document_.removeColorSampler(pinIndex)) {
+    refreshColorCalibrationLutAndSamplers();
+  }
 }
 
 }  // namespace xuandu

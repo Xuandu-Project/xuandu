@@ -20,6 +20,7 @@ class QSplitter;
 
 namespace xuandu {
 
+class ColorCalibrationInfoDialog;
 class ColorRangeDialog;
 class ImageProgressDialog;
 class LayerTrackPanel;
@@ -79,6 +80,10 @@ class PaintingWorkspace : public QWidget {
   void startAiRestoration();
   void cancelAiRestoration();
   void refreshAiSettingsState();
+  void openColorCalibrationInfoPanel();
+  void bakeColorAdjustments();
+  void saveColorCalibrationPreset();
+  void loadColorCalibrationPreset();
   void moveActiveContent(int dx, int dy, bool duplicate = false);
   void alignActiveContent(MoveAlignMode mode);
   void stepCloneBrushSize(bool increase);
@@ -124,6 +129,12 @@ class PaintingWorkspace : public QWidget {
   void syncCloneOptionsToUi();
   void syncSpotHealingOptionsToUi();
   void syncAiOptionsToUi();
+  void refreshColorCalibrationLutAndSamplers();
+  void syncColorCalibrationUi(const QString& preferSelectLayerId = {});
+  void handleEyedropperHovered(const QPointF& imagePoint);
+  void handleEyedropperClicked(const QPointF& imagePoint, bool dropPin);
+  void handleColorSamplerPinMoved(int pinIndex, const QPointF& imagePoint);
+  void handleColorSamplerPinRemoved(int pinIndex);
   void handleAiClientFinished(const QImage& restoredImage, const QString& requestId);
   void handleAiClientFailed(const QString& errorMessage, bool cancelled);
   void finishAiProgressDialog();
@@ -145,6 +156,10 @@ class PaintingWorkspace : public QWidget {
   CloneStampUiOptions cloneOptions_;
   SpotHealingUiOptions spotOptions_;
   AiRestorationOptions aiOptions_;
+  EyedropperSampleSize eyedropperSampleSize_ = EyedropperSampleSize::Average5x5;
+  bool eyedropperPinMode_ = false;
+  double colorTolerancePct_ = 2.0;
+  std::optional<QPointF> lastEyedropperHoverImg_;
   std::optional<int> customTrackHeight_;
   bool importing_ = false;
   bool busy_ = false;
@@ -165,6 +180,7 @@ class PaintingWorkspace : public QWidget {
   ImageProgressDialog* progressDialog_ = nullptr;
   ImageProgressDialog* aiProgressDialog_ = nullptr;
   ColorRangeDialog* colorRangeDialog_ = nullptr;
+  ColorCalibrationInfoDialog* colorCalibrationInfoDialog_ = nullptr;
   QwenImageEditClient* aiClient_ = nullptr;
 };
 

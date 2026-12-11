@@ -4,15 +4,19 @@
 #include <QPoint>
 #include <QRect>
 
+#include <array>
 #include <optional>
 
 #include "core/imaging/AiRestorationEngine.h"
+#include "core/imaging/ColorAdjustmentEngine.h"
 #include "pages/painting-restoration/PaintingTypes.h"
 
 namespace xuandu {
 
 class AiRestorationInspectorCard;
 class CloneStampInspectorCard;
+class ColorCalibrationInspectorCard;
+class EyedropperInspectorCard;
 class LassoInspectorCard;
 class MoveInspectorCard;
 class SelectionTransformInspectorCard;
@@ -44,6 +48,15 @@ class PaintingInspector : public QFrame {
   void setAiApiKeyConfigured(bool configured);
   void setAiRunning(bool running);
   void setAiFeedbackMessage(const QString& message, bool isError);
+  void setColorAdjustmentStack(
+      const ColorAdjustmentStack& stack,
+      const QString& preferSelectLayerId = {});
+  void setColorCalibrationHistogram(const std::array<int, 256>& histogram);
+  void setColorCalibrationHasImage(bool hasImage);
+  void setEyedropperPinMode(bool pinMode);
+  void setEyedropperSampleSize(EyedropperSampleSize size);
+  void setEyedropperLiveReading(const SampledColorReading& reading);
+  void setEyedropperPinCount(int count);
   void applyResponsiveMetrics(int panelWidth);
 
  signals:
@@ -81,6 +94,25 @@ class PaintingInspector : public QFrame {
   void aiStartRestorationRequested();
   void aiOpenSettingsRequested();
   void aiSelectLassoRequested();
+  void calibPreviewEnabledChanged(bool enabled);
+  void calibAddLayerRequested(xuandu::ColorAdjustmentType type);
+  void calibCreateStandardStackRequested();
+  void calibLayerPreviewed(const xuandu::ColorAdjustmentLayer& layer);
+  void calibLayerCommitted(
+      const xuandu::ColorAdjustmentLayer& beforeLayer,
+      const xuandu::ColorAdjustmentLayer& afterLayer,
+      const QString& historyLabel);
+  void calibLayerEnabledChanged(const QString& layerId, bool enabled);
+  void calibLayerMoveRequested(const QString& layerId, int delta);
+  void calibLayerDeleteRequested(const QString& layerId);
+  void calibClearAllRequested();
+  void calibBakeRequested();
+  void calibSavePresetRequested();
+  void calibLoadPresetRequested();
+  void calibOpenInfoPanelRequested();
+  void eyedropperPinModeChanged(bool pinMode);
+  void eyedropperSampleSizeChanged(xuandu::EyedropperSampleSize size);
+  void eyedropperClearPinsRequested();
 
  private:
   void buildUi();
@@ -95,6 +127,8 @@ class PaintingInspector : public QFrame {
   LassoInspectorCard* lassoCard_ = nullptr;
   SpotHealingInspectorCard* spotHealingCard_ = nullptr;
   AiRestorationInspectorCard* aiRestorationCard_ = nullptr;
+  ColorCalibrationInspectorCard* colorCalibrationCard_ = nullptr;
+  EyedropperInspectorCard* eyedropperCard_ = nullptr;
 };
 
 }  // namespace xuandu

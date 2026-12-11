@@ -32,6 +32,8 @@ in vec2 vUv;
 in vec2 vImgPos;
 
 uniform sampler2D uTex;
+uniform sampler3D uAdjustmentLut;
+uniform int uUseAdjustmentLut;
 uniform sampler3D uDisplayLut;
 uniform int uUseDisplayLut;
 uniform vec2 uTexSize;
@@ -199,6 +201,14 @@ void main() {
       const float ga = 36.0 / 255.0;
       color = vec4(vec3(ga) + color.rgb * (1.0 - ga), ga + color.a * (1.0 - ga));
     }
+  }
+
+  // Optional non-destructive manual color calibration 3D LUT (Brightness/Contrast, Curves, Hue/Sat, Selective Color)
+  if (uUseAdjustmentLut != 0 && color.a > 1e-4) {
+    vec3 straight = clamp(color.rgb / color.a, 0.0, 1.0);
+    vec3 lutCoord = straight * (32.0 / 33.0) + (0.5 / 33.0);
+    vec3 mapped = texture(uAdjustmentLut, lutCoord).rgb;
+    color.rgb = mapped * color.a;
   }
 
   // Optional Working sRGB -> System Monitor ICC 3D LUT (matches Photoshop Display Color Management)

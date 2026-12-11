@@ -602,4 +602,115 @@ void CanvasOverlayRenderer::drawSelectionTransformOverlay(
   painter.restore();
 }
 
+void CanvasOverlayRenderer::drawColorCalibrationOverlay(
+    QPainter& painter,
+    const ArtboardRect& artboard,
+    int imageWidth,
+    int imageHeight,
+    const CanvasOverlayState& overlay) {
+  if (imageWidth <= 0 || imageHeight <= 0 || artboard.width <= 0.0 || artboard.height <= 0.0) {
+    return;
+  }
+  if (overlay.colorSamplerPins.empty() && !overlay.eyedropperActive) {
+    return;
+  }
+
+  painter.save();
+  painter.setRenderHint(QPainter::Antialiasing, true);
+
+  QFont badgeFont(QString::fromLatin1(theme::kFontUi));
+  badgeFont.setPixelSize(10);
+  badgeFont.setBold(true);
+  painter.setFont(badgeFont);
+
+  // 1. Draw all fixed Color Sampler pins (#1, #2, #3, #4 ...)
+  for (const auto& pin : overlay.colorSamplerPins) {
+    const QPointF pt = mapImgToLocal(pin.imagePos, artboard, imageWidth, imageHeight);
+    const qreal arm = 8.0;
+    const qreal r = 3.5;
+
+    // Outer dark halo for contrast on bright paper
+    painter.setPen(QPen(QColor(0, 0, 0, 210), 2.4));
+    painter.setBrush(Qt::NoBrush);
+    painter.drawEllipse(pt, r, r);
+    painter.drawLine(QPointF(pt.x() - arm, pt.y()), QPointF(pt.x() - r, pt.y()));
+    painter.drawLine(QPointF(pt.x() + r, pt.y()), QPointF(pt.x() + arm, pt.y()));
+    painter.drawLine(QPointF(pt.x(), pt.y() - arm), QPointF(pt.x(), pt.y() - r));
+    painter.drawLine(QPointF(pt.x(), pt.y() + r), QPointF(pt.x(), pt.y() + arm));
+
+    // Inner crisp white / accent crosshair
+    const QColor accent = pin.hasTarget
+                              ? (pin.withinTolerance ? QColor(0x4c, 0xd9, 0x7b)
+                                                     : QColor(0xff, 0xc4, 0x4d))
+                              : (pin.selected ? QColor(0x5a, 0xa9, 0xff) : Qt::white);
+    painter.setPen(QPen(accent, 1.2));
+    painter.drawEllipse(pt, r, r);
+    painter.drawLine(QPointF(pt.x() - arm, pt.y()), QPointF(pt.x() - r, pt.y()));
+    painter.drawLine(QPointF(pt.x() + r, pt.y()), QPointF(pt.x() + arm, pt.y()));
+    painter.drawLine(QPointF(pt.x(), pt.y() - arm), QPointF(pt.x(), pt.y() - r));
+    painter.drawLine(QPointF(pt.x(), pt.y() + r), QPointF(pt.x(), pt.y() + arm));
+
+    // Compact numbered badge (#1 .. #8)
+    const QString tag = QStringLiteral("#%1").arg(pin.index);
+    const QRectF pill(pt.x() + 7.0, pt.y() + 5.0, 20.0, 14.0);
+    painter.setPen(QPen(accent, 1.0));
+    painter.setBrush(QColor(22, 24, 28, 224));
+    painter.drawRoundedRect(pill, 3.0, 3.0);
+    painter.setPen(Qt::white);
+    painter.drawText(pill, Qt::AlignCenter, tag);
+  }
+
+  // 2. Photoshop-style dual-ring Eyedropper preview around cursor while sampling
+  if (overlay.eyedropperActive && overlay.cursorInside && !overlay.spaceOrPanning &&
+      overlay.eyedropperHoverValid && overlay.eyedropperAfterColor.isValid()) {
+    const QPointF c = overlay.cursorPos;
+    const qreal outerR = 26.0;
+    const qreal innerR = 18.0;
+    const QRectF outerRect(c.x() - outerR, c.y() - outerR, outerR * 2.0, outerR * 2.0);
+
+    // Draw hollow ring: top half = after color, bottom half = before color (transparent center!)
+    QPainterPath innerHole;
+    innerHole.addEllipse(c, innerR, innerR);
+
+    QPainterPath topHalf;
+    topHalf.moveTo(c);
+    topHalf.arcTo(outerRect, 0.0, 180.0);
+    topHalf.closeSubpath();
+    topHalf = topHalf.subtracted(innerHole);
+
+    QPainterPath botHalf;
+    botHalf.moveTo(c);
+    botHalf.arcTo(outerRect, 180.0, 180.0);
+    botHalf.closeSubpath();
+    botHalf = botHalf.subtracted(innerHole);
+
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(overlay.eyedropperAfterColor);
+    painter.drawPath(topHalf);
+    painter.setBrush(overlay.eyedropperBeforeColor.isValid() ? overlay.eyedropperBeforeColor
+                                                             : overlay.eyedropperAfterColor);
+    painter.drawPath(botHalf);
+
+    // Cut out center transparency ring cleanly via clip ring or redraw thin concentric strokes
+    painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(QColor(20, 20, 20, 220), 2.0));
+    painter.drawEllipse(c, outerR, outerR);
+    painter.setPen(QPen(QColor(240, 240, 240, 220), 1.0));
+    painter.drawEllipse(c, outerR - 1.0, outerR - 1.0);
+    painter.setPen(QPen(QColor(25, 25, 25, 210), 1.4));
+    painter.drawEllipse(c, innerR, innerR);
+
+    // Center crosshair
+    painter.setPen(QPen(QColor(0, 0, 0, 200), 2.0));
+    painter.drawLine(QPointF(c.x() - 6.0, c.y()), QPointF(c.x() + 6.0, c.y()));
+    painter.drawLine(QPointF(c.x(), c.y() - 6.0), QPointF(c.x(), c.y() + 6.0));
+    painter.setPen(QPen(Qt::white, 1.0));
+    painter.drawLine(QPointF(c.x() - 6.0, c.y()), QPointF(c.x() + 6.0, c.y()));
+    painter.drawLine(QPointF(c.x(), c.y() - 6.0), QPointF(c.x(), c.y() + 6.0));
+  }
+
+  painter.restore();
+}
+
 }  // namespace xuandu

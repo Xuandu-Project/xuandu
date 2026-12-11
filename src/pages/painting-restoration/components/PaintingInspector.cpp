@@ -9,6 +9,8 @@
 #include "app/AppTheme.h"
 #include "pages/painting-restoration/components/inspector/AiRestorationInspectorCard.h"
 #include "pages/painting-restoration/components/inspector/CloneStampInspectorCard.h"
+#include "pages/painting-restoration/components/inspector/ColorCalibrationInspectorCard.h"
+#include "pages/painting-restoration/components/inspector/EyedropperInspectorCard.h"
 #include "pages/painting-restoration/components/inspector/LassoInspectorCard.h"
 #include "pages/painting-restoration/components/inspector/MoveInspectorCard.h"
 #include "pages/painting-restoration/components/inspector/SelectionTransformInspectorCard.h"
@@ -58,6 +60,8 @@ void PaintingInspector::buildUi() {
   lassoCard_ = new LassoInspectorCard(body);
   spotHealingCard_ = new SpotHealingInspectorCard(body);
   aiRestorationCard_ = new AiRestorationInspectorCard(body);
+  colorCalibrationCard_ = new ColorCalibrationInspectorCard(body);
+  eyedropperCard_ = new EyedropperInspectorCard(body);
 
   connect(
       selectionTransformCard_,
@@ -235,12 +239,106 @@ void PaintingInspector::buildUi() {
       this,
       &PaintingInspector::aiSelectLassoRequested);
 
+  connect(
+      colorCalibrationCard_,
+      &ColorCalibrationInspectorCard::previewEnabledChanged,
+      this,
+      &PaintingInspector::calibPreviewEnabledChanged);
+  connect(
+      colorCalibrationCard_,
+      &ColorCalibrationInspectorCard::addAdjustmentLayerRequested,
+      this,
+      &PaintingInspector::calibAddLayerRequested);
+  connect(
+      colorCalibrationCard_,
+      &ColorCalibrationInspectorCard::createStandardStackRequested,
+      this,
+      &PaintingInspector::calibCreateStandardStackRequested);
+  connect(
+      colorCalibrationCard_,
+      &ColorCalibrationInspectorCard::adjustmentLayerPreviewed,
+      this,
+      &PaintingInspector::calibLayerPreviewed);
+  connect(
+      colorCalibrationCard_,
+      &ColorCalibrationInspectorCard::adjustmentLayerCommitted,
+      this,
+      &PaintingInspector::calibLayerCommitted);
+  connect(
+      colorCalibrationCard_,
+      &ColorCalibrationInspectorCard::adjustmentLayerEnabledChanged,
+      this,
+      &PaintingInspector::calibLayerEnabledChanged);
+  connect(
+      colorCalibrationCard_,
+      &ColorCalibrationInspectorCard::adjustmentLayerMoveRequested,
+      this,
+      &PaintingInspector::calibLayerMoveRequested);
+  connect(
+      colorCalibrationCard_,
+      &ColorCalibrationInspectorCard::adjustmentLayerDeleteRequested,
+      this,
+      &PaintingInspector::calibLayerDeleteRequested);
+  connect(
+      colorCalibrationCard_,
+      &ColorCalibrationInspectorCard::clearAllAdjustmentsRequested,
+      this,
+      &PaintingInspector::calibClearAllRequested);
+  connect(
+      colorCalibrationCard_,
+      &ColorCalibrationInspectorCard::bakeAdjustmentsRequested,
+      this,
+      &PaintingInspector::calibBakeRequested);
+  connect(
+      colorCalibrationCard_,
+      &ColorCalibrationInspectorCard::savePresetRequested,
+      this,
+      &PaintingInspector::calibSavePresetRequested);
+  connect(
+      colorCalibrationCard_,
+      &ColorCalibrationInspectorCard::loadPresetRequested,
+      this,
+      &PaintingInspector::calibLoadPresetRequested);
+  connect(
+      colorCalibrationCard_,
+      &ColorCalibrationInspectorCard::openInfoPanelRequested,
+      this,
+      &PaintingInspector::calibOpenInfoPanelRequested);
+  connect(
+      colorCalibrationCard_,
+      &ColorCalibrationInspectorCard::togglePinModeRequested,
+      this,
+      &PaintingInspector::eyedropperPinModeChanged);
+
+  connect(
+      eyedropperCard_,
+      &EyedropperInspectorCard::pinModeChanged,
+      this,
+      &PaintingInspector::eyedropperPinModeChanged);
+  connect(
+      eyedropperCard_,
+      &EyedropperInspectorCard::sampleSizeChanged,
+      this,
+      &PaintingInspector::eyedropperSampleSizeChanged);
+  connect(
+      eyedropperCard_,
+      &EyedropperInspectorCard::openInfoPanelRequested,
+      this,
+      &PaintingInspector::calibOpenInfoPanelRequested);
+  connect(
+      eyedropperCard_,
+      &EyedropperInspectorCard::clearPinsRequested,
+      this,
+      &PaintingInspector::eyedropperClearPinsRequested);
+
   bodyLayout->addWidget(selectionTransformCard_);
   bodyLayout->addWidget(moveCard_);
   bodyLayout->addWidget(cloneCard_);
   bodyLayout->addWidget(lassoCard_);
   bodyLayout->addWidget(spotHealingCard_);
   bodyLayout->addWidget(aiRestorationCard_);
+  bodyLayout->addWidget(colorCalibrationCard_);
+  bodyLayout->addWidget(eyedropperCard_);
   bodyLayout->addStretch(1);
 
   scrollArea->setWidget(body);
@@ -350,6 +448,53 @@ void PaintingInspector::setAiFeedbackMessage(const QString& message, bool isErro
   }
 }
 
+void PaintingInspector::setColorAdjustmentStack(
+    const ColorAdjustmentStack& stack,
+    const QString& preferSelectLayerId) {
+  if (colorCalibrationCard_) {
+    colorCalibrationCard_->setAdjustmentStack(stack, preferSelectLayerId);
+  }
+}
+
+void PaintingInspector::setColorCalibrationHistogram(const std::array<int, 256>& histogram) {
+  if (colorCalibrationCard_) {
+    colorCalibrationCard_->setHistogram(histogram);
+  }
+}
+
+void PaintingInspector::setColorCalibrationHasImage(bool hasImage) {
+  if (colorCalibrationCard_) {
+    colorCalibrationCard_->setHasCanvasImage(hasImage);
+  }
+}
+
+void PaintingInspector::setEyedropperPinMode(bool pinMode) {
+  if (colorCalibrationCard_) {
+    colorCalibrationCard_->setPinModeActive(pinMode);
+  }
+  if (eyedropperCard_) {
+    eyedropperCard_->setPinMode(pinMode);
+  }
+}
+
+void PaintingInspector::setEyedropperSampleSize(EyedropperSampleSize size) {
+  if (eyedropperCard_) {
+    eyedropperCard_->setSampleSize(size);
+  }
+}
+
+void PaintingInspector::setEyedropperLiveReading(const SampledColorReading& reading) {
+  if (eyedropperCard_) {
+    eyedropperCard_->setLiveReading(reading);
+  }
+}
+
+void PaintingInspector::setEyedropperPinCount(int count) {
+  if (eyedropperCard_) {
+    eyedropperCard_->setPinCount(count);
+  }
+}
+
 void PaintingInspector::applyResponsiveMetrics(int panelWidth) {
   setFixedWidth(panelWidth);
 }
@@ -374,6 +519,14 @@ void PaintingInspector::updateVisibleCards() {
   if (aiRestorationCard_) {
     aiRestorationCard_->setVisible(
         !selTransformActive_ && activeTool_ == PaintingActiveTool::AiRestoration);
+  }
+  if (colorCalibrationCard_) {
+    colorCalibrationCard_->setVisible(
+        !selTransformActive_ && activeTool_ == PaintingActiveTool::ColorCalibration);
+  }
+  if (eyedropperCard_) {
+    eyedropperCard_->setVisible(
+        !selTransformActive_ && activeTool_ == PaintingActiveTool::Eyedropper);
   }
 }
 

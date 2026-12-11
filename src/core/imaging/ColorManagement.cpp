@@ -1,8 +1,11 @@
 #include "core/imaging/ColorManagement.h"
 
 #include <QColorSpace>
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QMutex>
+#include <QMutexLocker>
 
 #include <lcms2.h>
 
@@ -556,6 +559,142 @@ QString describeIccProfile(const QByteArray& iccProfile) {
   const QString desc = readProfileDescription(profile);
   cmsCloseProfile(profile);
   return desc;
+}
+
+namespace {
+
+struct CmykConverterState {
+  cmsHTRANSFORM transform = nullptr;
+  QString profileName;
+
+  CmykConverterState() {
+    const QStringList searchDirs = {
+        QStringLiteral("C:/Program Files/Common Files/Adobe/Color/Profiles/Recommended"),
+        QStringLiteral("C:/Program Files (x86)/Common Files/Adobe/Color/Profiles/Recommended"),
+        QStringLiteral("C:/Windows/System32/spool/drivers/color"),
+    };
+    const QStringList preferredNames = {
+        QStringLiteral("USWebCoatedSWOP.icc"),
+        QStringLiteral("WebCoatedSWOP2006Grade5.icc"),
+        QStringLiteral("JapanColor2001Coated.icc"),
+        QStringLiteral("CoatedFOGRA39.icc"),
+        QStringLiteral("RSWOP.icm"),
+    };
+
+    cmsHPROFILE cmykProfile = nullptr;
+    for (const QString& dirPath : searchDirs) {
+      QDir dir(dirPath);
+      if (!dir.exists()) {
+        continue;
+      }
+      for (const QString& fileName : preferredNames) {
+        const QString fullPath = dir.filePath(fileName);
+        if (!QFileInfo::exists(fullPath)) {
+          continue;
+        }
+        QFile file(fullPath);
+        if (!file.open(QIODevice::ReadOnly)) {
+          continue;
+        }
+        const QByteArray raw = file.readAll();
+        if (raw.isEmpty()) {
+          continue;
+        }
+        cmsHPROFILE candidate =
+            cmsOpenProfileFromMem(raw.constData(), static_cast<cmsUInt32Number>(raw.size()));
+        if (candidate && cmsGetColorSpace(candidate) == cmsSigCmykData) {
+          cmykProfile = candidate;
+          profileName = readProfileDescription(candidate);
+          if (profileName.isEmpty()) {
+            profileName = fileName;
+          }
+          break;
+        }
+        if (candidate) {
+          cmsCloseProfile(candidate);
+        }
+      }
+      if (cmykProfile) {
+        break;
+      }
+    }
+
+    if (cmykProfile) {
+      cmsHPROFILE srgb = cmsCreate_sRGBProfile();
+      if (srgb) {
+        transform = cmsCreateTransform(
+            srgb,
+            TYPE_RGB_8,
+            cmykProfile,
+            TYPE_CMYK_16,
+            INTENT_RELATIVE_COLORIMETRIC,
+            cmsFLAGS_BLACKPOINTCOMPENSATION);
+        cmsCloseProfile(srgb);
+      }
+      cmsCloseProfile(cmykProfile);
+    }
+
+    if (!transform) {
+      profileName = QStringLiteral("内置标准 CMYK (无外部 ICC)");
+    }
+  }
+
+  ~CmykConverterState() {
+    if (transform) {
+      cmsDeleteTransform(transform);
+      transform = nullptr;
+    }
+  }
+};
+
+const CmykConverterState& sharedCmykConverter() {
+  static const CmykConverterState instance;
+  return instance;
+}
+
+}  // namespace
+
+void convertSrgbToCmyk(
+    std::uint8_t r,
+    std::uint8_t g,
+    std::uint8_t b,
+    double& outC,
+    double& outM,
+    double& outY,
+    double& outK) {
+  const CmykConverterState& conv = sharedCmykConverter();
+  if (conv.transform) {
+    const std::uint8_t rgb[3] = {r, g, b};
+    std::uint16_t cmyk16[4] = {0, 0, 0, 0};
+    cmsDoTransform(conv.transform, rgb, cmyk16, 1);
+    outC = std::clamp(static_cast<double>(cmyk16[0]) * 100.0 / 65535.0, 0.0, 100.0);
+    outM = std::clamp(static_cast<double>(cmyk16[1]) * 100.0 / 65535.0, 0.0, 100.0);
+    outY = std::clamp(static_cast<double>(cmyk16[2]) * 100.0 / 65535.0, 0.0, 100.0);
+    outK = std::clamp(static_cast<double>(cmyk16[3]) * 100.0 / 65535.0, 0.0, 100.0);
+    return;
+  }
+
+  // Fallback smooth GCR CMYK conversion when no system CMYK ICC profile is present
+  const double rf = r / 255.0;
+  const double gf = g / 255.0;
+  const double bf = b / 255.0;
+  const double k = 1.0 - std::max({rf, gf, bf});
+  if (k >= 1.0 - 1e-6) {
+    outC = 0.0;
+    outM = 0.0;
+    outY = 0.0;
+    outK = 100.0;
+    return;
+  }
+  const double inv = 1.0 / (1.0 - k);
+  outC = std::clamp((1.0 - rf - k) * inv * 100.0, 0.0, 100.0);
+  outM = std::clamp((1.0 - gf - k) * inv * 100.0, 0.0, 100.0);
+  outY = std::clamp((1.0 - bf - k) * inv * 100.0, 0.0, 100.0);
+  outK = std::clamp(k * 100.0, 0.0, 100.0);
+}
+
+QString activeCmykProfileDescription() {
+  return sharedCmykConverter().profileName;
 }
 
 }  // namespace xuandu

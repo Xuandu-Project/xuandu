@@ -41,6 +41,7 @@ namespace xuandu {
 
 class CloneStampTool;
 class ColorRangeTool;
+class EyedropperTool;
 class LassoTool;
 class MoveTool;
 class PaintingGpuSurface;
@@ -112,6 +113,13 @@ class PaintingCanvas : public QFrame, private ICanvasToolHost {
       ColorRangeEyedropperMode mode = ColorRangeEyedropperMode::Sample);
   void setColorRangePreviewImage(QImage previewImage);
 
+  // Manual Color Calibration 3D LUT live preview & Eyedropper / Color Sampler pins
+  void setColorAdjustmentLut(const DisplayColorLut& lut);
+  void setEyedropperActive(bool active);
+  void setEyedropperPinMode(bool pinMode);
+  void setColorSamplerPins(std::vector<CanvasOverlayState::ColorSamplerPinVisual> pins);
+  void setEyedropperHoverColors(bool valid, const QColor& beforeColor, const QColor& afterColor);
+
   void fitToScreen();
   void zoomToActualPixels();
   void zoomByFactor(double factor);
@@ -133,6 +141,10 @@ class PaintingCanvas : public QFrame, private ICanvasToolHost {
       const QPointF& imagePoint,
       xuandu::ColorRangeEyedropperMode effectiveMode);
   void moveContentCommitted(int dx, int dy, bool duplicate);
+  void eyedropperHovered(const QPointF& imagePoint);
+  void eyedropperClicked(const QPointF& imagePoint, bool dropPin);
+  void colorSamplerPinMoved(int pinIndex, const QPointF& imagePoint);
+  void colorSamplerPinRemoved(int pinIndex);
 
  protected:
   void paintEvent(QPaintEvent* event) override;
@@ -218,6 +230,18 @@ class PaintingCanvas : public QFrame, private ICanvasToolHost {
   void emitMoveContentCommitted(int dx, int dy, bool duplicate) override {
     emit moveContentCommitted(dx, dy, duplicate);
   }
+  void emitEyedropperHovered(const QPointF& imagePoint) override {
+    emit eyedropperHovered(imagePoint);
+  }
+  void emitEyedropperClicked(const QPointF& imagePoint, bool dropPin) override {
+    emit eyedropperClicked(imagePoint, dropPin);
+  }
+  void emitColorSamplerPinMoved(int pinIndex, const QPointF& imagePoint) override {
+    emit colorSamplerPinMoved(pinIndex, imagePoint);
+  }
+  void emitColorSamplerPinRemoved(int pinIndex) override {
+    emit colorSamplerPinRemoved(pinIndex);
+  }
 
   void buildUi();
   void initRenderBackend();
@@ -285,6 +309,7 @@ class PaintingCanvas : public QFrame, private ICanvasToolHost {
   bool cpuAntsCacheValid_ = false;
 
   // Shared selection & source state
+  DisplayColorLut colorAdjustmentLut_;
   std::shared_ptr<const SelectionMask> selectionMask_;
   QPointF selectionDragOffsetImg_;
   QTimer* marchingAntsTimer_ = nullptr;
@@ -312,7 +337,8 @@ class PaintingCanvas : public QFrame, private ICanvasToolHost {
   std::unique_ptr<CloneStampTool> cloneStampTool_;
   std::unique_ptr<LassoTool> lassoTool_;
   std::unique_ptr<SpotHealingTool> spotHealingTool_;
-  std::array<ICanvasTool*, 6> toolDispatchOrder_ = {};
+  std::unique_ptr<EyedropperTool> eyedropperTool_;
+  std::array<ICanvasTool*, 7> toolDispatchOrder_ = {};
 
   QFrame* statusOverlay_ = nullptr;
   QLabel* zoomReadout_ = nullptr;

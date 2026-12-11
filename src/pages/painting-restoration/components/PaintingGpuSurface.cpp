@@ -203,6 +203,12 @@ void PaintingGpuSurface::setActiveLayerOffset(const QPointF& offsetImg) {
   update();
 }
 
+void PaintingGpuSurface::setAdjustmentLut(const DisplayColorLut& lut) {
+  pendingAdjustmentLut_ = lut;
+  adjustmentLutNeedsUpload_ = true;
+  update();
+}
+
 void PaintingGpuSurface::uploadDirtyRect(const QRect& dirtyRect, const QImage& regionPixels) {
   if (dirtyRect.isEmpty() || regionPixels.isNull()) {
     return;
@@ -310,6 +316,8 @@ void PaintingGpuSurface::initializeGL() {
   locSelStepImg_ = shader_->uniformLocation("uSelStepImg");
   locSelWSign_ = shader_->uniformLocation("uSelWSign");
   locSelSrcBounds_ = shader_->uniformLocation("uSelSrcBounds");
+  locAdjustmentLut_ = shader_->uniformLocation("uAdjustmentLut");
+  locUseAdjustmentLut_ = shader_->uniformLocation("uUseAdjustmentLut");
   locDisplayLut_ = shader_->uniformLocation("uDisplayLut");
   locUseDisplayLut_ = shader_->uniformLocation("uUseDisplayLut");
   locTex_ = shader_->uniformLocation("uTex");
@@ -341,6 +349,7 @@ void PaintingGpuSurface::cleanupGlResources() {
   destroyGrid(underlayGrid_);
   destroyStreamedTileCache();
   destroyLiveStrokeTexture();
+  destroyAdjustmentLutTexture();
   destroyDisplayLutTexture();
   destroySelectionTexture();
   if (vbo_ != 0) {
@@ -412,6 +421,83 @@ void PaintingGpuSurface::uploadDisplayLutTexture() {
   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
   glBindTexture(GL_TEXTURE_3D, 0);
   displayLutActive_ = true;
+}
+
+void PaintingGpuSurface::destroyAdjustmentLutTexture() {
+  if (adjustmentLutTex_ != 0) {
+    glDeleteTextures(1, &adjustmentLutTex_);
+    adjustmentLutTex_ = 0;
+  }
+  adjustmentLutActive_ = false;
+}
+
+void PaintingGpuSurface::flushAdjustmentLutUpload() {
+  if (!adjustmentLutNeedsUpload_) {
+    return;
+  }
+  adjustmentLutNeedsUpload_ = false;
+  if (!pendingAdjustmentLut_.isValid()) {
+    adjustmentLutActive_ = false;
+    return;
+  }
+  constexpr int N = DisplayColorLut::kGridSize;
+  const bool needAlloc = (adjustmentLutTex_ == 0);
+  if (needAlloc) {
+    glGenTextures(1, &adjustmentLutTex_);
+  }
+  glBindTexture(GL_TEXTURE_3D, adjustmentLutTex_);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  if (needAlloc) {
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage3D(
+        GL_TEXTURE_3D,
+        0,
+        GL_RGB8,
+        N,
+        N,
+        N,
+        0,
+        GL_RGB,
+        GL_UNSIGNED_BYTE,
+        pendingAdjustmentLut_.rgbData.data());
+  } else {
+    glTexSubImage3D(
+        GL_TEXTURE_3D,
+        0,
+        0,
+        0,
+        0,
+        N,
+        N,
+        N,
+        GL_RGB,
+        GL_UNSIGNED_BYTE,
+        pendingAdjustmentLut_.rgbData.data());
+  }
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+  glBindTexture(GL_TEXTURE_3D, 0);
+  adjustmentLutActive_ = true;
+}
+
+void PaintingGpuSurface::bindColorLuts() {
+  const bool useAdj = adjustmentLutActive_ && adjustmentLutTex_ != 0;
+  shader_->setUniformValue(locUseAdjustmentLut_, useAdj ? 1 : 0);
+  if (useAdj) {
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_3D, adjustmentLutTex_);
+    shader_->setUniformValue(locAdjustmentLut_, 2);
+  }
+  const bool useDisp = displayLutActive_ && displayLutTex_ != 0;
+  shader_->setUniformValue(locUseDisplayLut_, useDisp ? 1 : 0);
+  if (useDisp) {
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_3D, displayLutTex_);
+    shader_->setUniformValue(locDisplayLut_, 1);
+  }
 }
 
 void PaintingGpuSurface::destroyGrid(TextureGrid& grid) {
@@ -782,12 +868,7 @@ void PaintingGpuSurface::drawTextureGrid(
   shader_->setUniformValue(locDpr_, static_cast<float>(dpr));
   shader_->setUniformValue(locUsePixelated_, usePixelated ? 1 : 0);
   shader_->setUniformValue(locShowPixelGrid_, showGrid ? 1 : 0);
-  shader_->setUniformValue(locUseDisplayLut_, (displayLutActive_ && displayLutTex_ != 0) ? 1 : 0);
-  if (displayLutActive_ && displayLutTex_ != 0) {
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_3D, displayLutTex_);
-    shader_->setUniformValue(locDisplayLut_, 1);
-  }
+  bindColorLuts();
 
   glActiveTexture(GL_TEXTURE0);
   shader_->setUniformValue(locTex_, 0);
@@ -1040,12 +1121,7 @@ bool PaintingGpuSurface::drawTiledSurfaceStreamed(double dpr, const QPointF& off
   shader_->setUniformValue(locDpr_, static_cast<float>(dpr));
   shader_->setUniformValue(locUsePixelated_, usePixelated ? 1 : 0);
   shader_->setUniformValue(locShowPixelGrid_, showGrid ? 1 : 0);
-  shader_->setUniformValue(locUseDisplayLut_, (displayLutActive_ && displayLutTex_ != 0) ? 1 : 0);
-  if (displayLutActive_ && displayLutTex_ != 0) {
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_3D, displayLutTex_);
-    shader_->setUniformValue(locDisplayLut_, 1);
-  }
+  bindColorLuts();
 
   glActiveTexture(GL_TEXTURE0);
   shader_->setUniformValue(locTex_, 0);
@@ -1110,12 +1186,7 @@ void PaintingGpuSurface::drawLiveStrokeOverlay(double dpr) {
   shader_->setUniformValue(locDpr_, static_cast<float>(dpr));
   shader_->setUniformValue(locUsePixelated_, usePixelated ? 1 : 0);
   shader_->setUniformValue(locShowPixelGrid_, showGrid ? 1 : 0);
-  shader_->setUniformValue(locUseDisplayLut_, (displayLutActive_ && displayLutTex_ != 0) ? 1 : 0);
-  if (displayLutActive_ && displayLutTex_ != 0) {
-    glActiveTexture(GL_TEXTURE1);
-    glBindTexture(GL_TEXTURE_3D, displayLutTex_);
-    shader_->setUniformValue(locDisplayLut_, 1);
-  }
+  bindColorLuts();
 
   glActiveTexture(GL_TEXTURE0);
   shader_->setUniformValue(locTex_, 0);
@@ -1157,6 +1228,7 @@ void PaintingGpuSurface::paintGL() {
   const int physH = std::max(1, static_cast<int>(std::lround(height() * dpr)));
 
   // 1. Flush queued full uploads and incremental dirty-rect patches
+  flushAdjustmentLutUpload();
   if (activeNeedsFullUpload_) {
     if (pendingSurface_ && pendingSurface_->isValid()) {
       uploadFullImageToGrid(pendingSurface_->fullImage(), activeGrid_);

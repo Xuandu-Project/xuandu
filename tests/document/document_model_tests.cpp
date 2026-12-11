@@ -562,6 +562,96 @@ void testTiledColorRangeLayerViaCopyAndCut() {
   }
 }
 
+void testManualColorCalibrationDocumentFlow() {
+  using namespace xuandu;
+
+  QImage img(160, 120, QImage::Format_ARGB32_Premultiplied);
+  img.fill(QColor(40, 70, 150, 255));
+  auto surf = ImageSurface::fromDecodedImage(img, 160, 120, false, QStringLiteral("png"), 1024);
+  CHECK(surf != nullptr);
+
+  PaintingDocumentModel doc;
+  ImageLoadResult res;
+  res.displayName = QStringLiteral("校色测试图");
+  res.surface = surf;
+  CHECK(doc.appendImageLayers({res}) == 1);
+
+  // 1. Add non-destructive adjustment stack & verify undo/redo
+  doc.loadStandardCalibrationStack();
+  CHECK(doc.colorAdjustments().layers.size() == 4);
+  CHECK(doc.canUndo());
+
+  ColorAdjustmentLayer beforeBc = doc.colorAdjustments().layers[1];
+  ColorAdjustmentLayer afterBc = beforeBc;
+  afterBc.brightnessContrast.brightness = 40;
+  CHECK(doc.previewColorAdjustmentLayer(afterBc));
+  CHECK(doc.commitColorAdjustmentLayer(beforeBc, afterBc, QStringLiteral("调整亮度")));
+  CHECK(doc.colorAdjustments().hasActiveEffect());
+
+  // 2. Exact sampling Before vs After
+  const int pinIdx = doc.addColorSampler(QPointF(50, 50));
+  CHECK(pinIdx == 1 && doc.colorSamplers().size() == 1);
+  const SampledColorReading reading =
+      doc.sampleCanvasReading(QPointF(50, 50), EyedropperSampleSize::Average5x5);
+  CHECK(reading.valid);
+  CHECK(reading.beforeRgb == QColor(40, 70, 150, 255));
+  CHECK(reading.afterRgb.blue() > reading.beforeRgb.blue());
+
+  // 3. Reorder & toggle visibility
+  const QString bcId = afterBc.id;
+  CHECK(doc.setColorAdjustmentLayerEnabled(bcId, false));
+  CHECK(!doc.colorAdjustments().hasActiveEffect());
+  CHECK(doc.undo());  // Re-enables layer
+  CHECK(doc.colorAdjustments().hasActiveEffect());
+  CHECK(doc.moveColorAdjustmentLayer(bcId, +1));
+  CHECK(doc.colorAdjustments().layers[2].id == bcId);
+
+  // 4. Bake non-destructive adjustments into active image layer & undo
+  const QString layerId = doc.activeLayer()->id;
+  CHECK(doc.bakeColorAdjustmentsToActiveLayer());
+  CHECK(doc.colorAdjustments().layers.empty());
+  CHECK(doc.activeLayer()->id == layerId);
+  const QColor bakedPx = doc.sampleRawCanvasColor(QPointF(50, 50), EyedropperSampleSize::Point1x1);
+  CHECK(bakedPx == reading.afterRgb);
+
+  // Undo bake restores original raw pixels AND the non-destructive adjustment stack!
+  CHECK(doc.undo());
+  CHECK(doc.colorAdjustments().layers.size() == 4);
+  CHECK(doc.sampleRawCanvasColor(QPointF(50, 50), EyedropperSampleSize::Point1x1) ==
+        QColor(40, 70, 150, 255));
+
+  // 5. Verify tiled BigTIFF baking works cleanly without materializing full image
+  QTemporaryDir tempDir;
+  CHECK(tempDir.isValid());
+  const QString tifPath = tempDir.filePath(QStringLiteral("calib_tiled.tif"));
+  CHECK(writeTestTiffRgb8(tifPath, 1024, 1024, true, {}));
+  auto pyr = TiledImagePyramid::openTiff(tifPath);
+  CHECK(pyr != nullptr);
+  auto tiledSurf = ImageSurface::fromTiledPyramid(pyr, QStringLiteral("tif"));
+  CHECK(tiledSurf != nullptr && tiledSurf->isTiled());
+
+  PaintingDocumentModel tiledDoc;
+  ImageLoadResult tRes;
+  tRes.sourcePath = tifPath;
+  tRes.displayName = QStringLiteral("超大图校色测试");
+  tRes.surface = tiledSurf;
+  CHECK(tiledDoc.appendImageLayers({tRes}) == 1);
+  const QColor beforeTiledPx =
+      tiledDoc.sampleRawCanvasColor(QPointF(600, 600), EyedropperSampleSize::Point1x1);
+  const QString crvId = tiledDoc.addColorAdjustmentLayer(ColorAdjustmentType::Curves);
+  ColorAdjustmentLayer crvBefore = tiledDoc.colorAdjustments().layers[0];
+  ColorAdjustmentLayer crvAfter = crvBefore;
+  crvAfter.curves.points(CurveChannel::Rgb) = {{0, 20}, {128, 160}, {255, 255}};
+  CHECK(tiledDoc.previewColorAdjustmentLayer(crvAfter));
+  CHECK(tiledDoc.commitColorAdjustmentLayer(crvBefore, crvAfter));
+  CHECK(!crvId.isEmpty());
+  CHECK(tiledDoc.bakeColorAdjustmentsToActiveLayer());
+  CHECK(tiledDoc.activeLayer()->surface->isTiled());
+  const QColor afterTiledPx =
+      tiledDoc.sampleRawCanvasColor(QPointF(600, 600), EyedropperSampleSize::Point1x1);
+  CHECK(afterTiledPx.red() > beforeTiledPx.red() || afterTiledPx.green() > beforeTiledPx.green());
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -572,6 +662,7 @@ int main(int argc, char* argv[]) {
   testTiledDocumentUndoBranching();
   testNamedHistoryLabels();
   testTiledColorRangeLayerViaCopyAndCut();
+  testManualColorCalibrationDocumentFlow();
   if (xuandu_test::gFailures > 0) {
     std::cerr << xuandu_test::gFailures << " document check(s) failed.\n";
     return EXIT_FAILURE;

@@ -28,6 +28,8 @@ enum class ToolButtonId {
   CloneStamp,
   SpotHealing,
   AiRestoration,
+  ColorCalibration,
+  Eyedropper,
 };
 
 struct ToolButtonSpec {
@@ -35,7 +37,7 @@ struct ToolButtonSpec {
   const char16_t* label;
 };
 
-constexpr std::array<ToolButtonSpec, 8> kPaintingToolSpecs = {{
+constexpr std::array<ToolButtonSpec, 10> kPaintingToolSpecs = {{
     {ToolButtonId::NewLayer, u"新建图层"},
     {ToolButtonId::DuplicateLayer, u"复制图层"},
     {ToolButtonId::NewGroup, u"新建组"},
@@ -44,6 +46,8 @@ constexpr std::array<ToolButtonSpec, 8> kPaintingToolSpecs = {{
     {ToolButtonId::CloneStamp, u"仿制图章"},
     {ToolButtonId::SpotHealing, u"污点修复画笔"},
     {ToolButtonId::AiRestoration, u"AI 自动修复"},
+    {ToolButtonId::ColorCalibration, u"手动校色"},
+    {ToolButtonId::Eyedropper, u"吸管工具"},
 }};
 
 void refreshWidgetStyle(QWidget* widget) {
@@ -195,6 +199,19 @@ void PaintingTools::buildUi() {
         aiRestorationButton_ = button;
         button->setToolTip(QStringLiteral("AI 大模型局部自动修复（框选区域后一键修复）"));
         connect(button, &QPushButton::clicked, this, &PaintingTools::toggleAiRestorationRequested);
+        break;
+      case ToolButtonId::ColorCalibration:
+        colorCalibrationButton_ = button;
+        button->setToolTip(
+            QStringLiteral("PS 风格非破坏性手动校色（亮度/对比度、曲线、色相/饱和度、可选颜色）"));
+        connect(
+            button, &QPushButton::clicked, this, &PaintingTools::toggleColorCalibrationRequested);
+        break;
+      case ToolButtonId::Eyedropper:
+        eyedropperButton_ = button;
+        button->setToolTip(
+            QStringLiteral("吸管与颜色取样器 (I)：读取 CMYK/HSB 并在画布色卡放置固定取样点 #1~#8"));
+        connect(button, &QPushButton::clicked, this, &PaintingTools::toggleEyedropperRequested);
         break;
     }
 
@@ -386,6 +403,15 @@ void PaintingTools::updateToolButtonStates() {
   if (aiRestorationButton_) {
     aiRestorationButton_->setProperty("active", activeTool_ == PaintingActiveTool::AiRestoration);
     refreshWidgetStyle(aiRestorationButton_);
+  }
+  if (colorCalibrationButton_) {
+    colorCalibrationButton_->setProperty(
+        "active", activeTool_ == PaintingActiveTool::ColorCalibration);
+    refreshWidgetStyle(colorCalibrationButton_);
+  }
+  if (eyedropperButton_) {
+    eyedropperButton_->setProperty("active", activeTool_ == PaintingActiveTool::Eyedropper);
+    refreshWidgetStyle(eyedropperButton_);
   }
 }
 

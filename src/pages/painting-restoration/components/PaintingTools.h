@@ -37,6 +37,8 @@ class PaintingTools : public QFrame {
   void toggleCloneStampRequested();
   void toggleSpotHealingRequested();
   void toggleAiRestorationRequested();
+  void toggleColorCalibrationRequested();
+  void toggleEyedropperRequested();
 
  private:
   void buildUi();
@@ -57,6 +59,8 @@ class PaintingTools : public QFrame {
   QPushButton* cloneStampButton_ = nullptr;
   QPushButton* spotHealingButton_ = nullptr;
   QPushButton* aiRestorationButton_ = nullptr;
+  QPushButton* colorCalibrationButton_ = nullptr;
+  QPushButton* eyedropperButton_ = nullptr;
 };
 
 }  // namespace xuandu

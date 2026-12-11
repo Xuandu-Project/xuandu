@@ -103,6 +103,10 @@ class ICanvasToolHost {
       const QPointF& imagePoint,
       ColorRangeEyedropperMode effectiveMode) = 0;
   virtual void emitMoveContentCommitted(int dx, int dy, bool duplicate) = 0;
+  virtual void emitEyedropperHovered(const QPointF& imagePoint) = 0;
+  virtual void emitEyedropperClicked(const QPointF& imagePoint, bool dropPin) = 0;
+  virtual void emitColorSamplerPinMoved(int pinIndex, const QPointF& imagePoint) = 0;
+  virtual void emitColorSamplerPinRemoved(int pinIndex) = 0;
 };
 
 // Strategy interface for interactive PaintingCanvas tools.

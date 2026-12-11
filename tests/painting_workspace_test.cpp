@@ -80,8 +80,10 @@ void testPaintingWorkspaceUiAndImport(
 
   const auto toolButtons =
       workspace.findChildren<QPushButton*>(QStringLiteral("paintingToolButton"));
-  CHECK(toolButtons.size() == 8);
+  CHECK(toolButtons.size() == 10);
   CHECK(toolButtons[7]->text() == QStringLiteral("AI 自动修复"));
+  CHECK(toolButtons[8]->text() == QStringLiteral("手动校色"));
+  CHECK(toolButtons[9]->text() == QStringLiteral("吸管工具"));
   CHECK(!toolButtons[1]->isEnabled());
 
   QTemporaryDir tempDir;
@@ -1271,6 +1273,67 @@ void testAiRestorationClientAndUi() {
   CHECK(openSettingsBtn != nullptr && openSettingsBtn->isHidden());
 }
 
+void testManualColorCalibrationUi() {
+  using namespace xuandu;
+
+  PaintingWorkspace ws;
+  ws.resize(1280, 800);
+  ws.show();
+  QCoreApplication::processEvents();
+
+  // Import a synthetic scroll image
+  QTemporaryDir tmpDir;
+  CHECK(tmpDir.isValid());
+  const QString imgPath = tmpDir.filePath(QStringLiteral("calib_ui.png"));
+  CHECK(makeSyntheticScrollImage(640, 480, false).save(imgPath, "PNG"));
+  QEventLoop loop;
+  QObject::connect(&ws, &PaintingWorkspace::importFinished, &loop, &QEventLoop::quit);
+  ws.importFiles({imgPath});
+  loop.exec();
+  QThreadPool::globalInstance()->waitForDone();
+  CHECK(ws.layerCount() == 1);
+
+  // Activate Manual Color Calibration tool
+  ws.setActiveTool(PaintingActiveTool::ColorCalibration);
+  QCoreApplication::processEvents();
+  CHECK(ws.activeTool() == PaintingActiveTool::ColorCalibration);
+
+  auto* inspector = ws.findChild<QWidget*>(QStringLiteral("paintingInspector"));
+  auto* layerList = ws.findChild<QWidget*>(QStringLiteral("inspectorCalibLayerList"));
+  CHECK(inspector != nullptr && layerList != nullptr && !layerList->isHidden());
+
+  // Click "一键标准校色组" to create Curves + Brightness/Contrast + Hue/Sat + Selective Color
+  QPushButton* stdBtn = nullptr;
+  for (auto* btn : inspector->findChildren<QPushButton*>(QStringLiteral("inspectorCalibToolButton"))) {
+    if (btn->text() == QStringLiteral("一键标准校色组")) {
+      stdBtn = btn;
+      break;
+    }
+  }
+  CHECK(stdBtn != nullptr);
+  stdBtn->click();
+  QCoreApplication::processEvents();
+  CHECK(ws.document().colorAdjustments().layers.size() == 4);
+
+  // Verify inspector card never overflows inspector width at 1280x800 and 900x600
+  QWidget* calibCard = layerList->parentWidget();
+  CHECK(calibCard != nullptr);
+  CHECK(calibCard->width() <= inspector->width());
+  ws.resize(900, 600);
+  QCoreApplication::processEvents();
+  CHECK(calibCard->width() <= inspector->width());
+
+  // Activate Eyedropper & open Color Info / Swatch Calibration dialog
+  ws.setActiveTool(PaintingActiveTool::Eyedropper);
+  QCoreApplication::processEvents();
+  CHECK(ws.activeTool() == PaintingActiveTool::Eyedropper);
+  ws.openColorCalibrationInfoPanel();
+  QCoreApplication::processEvents();
+  auto* infoDlg = ws.findChild<QDialog*>(QStringLiteral("colorCalibrationInfoDialog"));
+  CHECK(infoDlg != nullptr && infoDlg->isVisible());
+  infoDlg->close();
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1286,6 +1349,7 @@ int main(int argc, char* argv[]) {
   testPaintingWorkspaceUiAndImport(loadedScreenshot, alphaScreenshot, cloneScreenshot);
   testTiledCanvasAndProgressRunnerUi();
   testAiRestorationClientAndUi();
+  testManualColorCalibrationUi();
   if (xuandu_test::gFailures > 0) {
     std::cerr << xuandu_test::gFailures << " UI check(s) failed.\n";
     return EXIT_FAILURE;

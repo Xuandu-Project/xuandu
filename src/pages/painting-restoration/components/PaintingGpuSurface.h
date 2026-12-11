@@ -54,6 +54,7 @@ class PaintingGpuSurface : public QOpenGLWidget, protected QOpenGLFunctions_3_3_
       const QTransform& invHomography,
       double wSign);
   void setActiveLayerOffset(const QPointF& offsetImg);
+  void setAdjustmentLut(const DisplayColorLut& lut);
 
   // Queues an incremental Level-0 dirty patch for glTexSubImage2D upload on the next frame.
   void uploadDirtyRect(const QRect& dirtyRect, const QImage& regionPixels);
@@ -134,6 +135,9 @@ class PaintingGpuSurface : public QOpenGLWidget, protected QOpenGLFunctions_3_3_
   void destroyLiveStrokeTexture();
   void destroyDisplayLutTexture();
   void uploadDisplayLutTexture();
+  void destroyAdjustmentLutTexture();
+  void flushAdjustmentLutUpload();
+  void bindColorLuts();
   void destroySelectionTexture();
   void uploadSelectionMaskTexture(const SelectionMask& mask);
   void uploadFullImageToGrid(const QImage& image, TextureGrid& grid);
@@ -186,9 +190,16 @@ class PaintingGpuSurface : public QOpenGLWidget, protected QOpenGLFunctions_3_3_
   int locSelStepImg_ = -1;
   int locSelWSign_ = -1;
   int locSelSrcBounds_ = -1;
+  int locAdjustmentLut_ = -1;
+  int locUseAdjustmentLut_ = -1;
   int locDisplayLut_ = -1;
   int locUseDisplayLut_ = -1;
   int locTex_ = -1;
+
+  GLuint adjustmentLutTex_ = 0;
+  bool adjustmentLutActive_ = false;
+  DisplayColorLut pendingAdjustmentLut_;
+  bool adjustmentLutNeedsUpload_ = false;
 
   GLuint displayLutTex_ = 0;
   bool displayLutActive_ = false;

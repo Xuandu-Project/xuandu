@@ -16,6 +16,7 @@
 #include "core/config/MemoryBudget.h"
 #include "core/imaging/AiRestorationEngine.h"
 #include "core/imaging/CloneStampEngine.h"
+#include "core/imaging/ColorAdjustmentEngine.h"
 #include "core/imaging/ColorManagement.h"
 #include "core/imaging/ColorRangeEngine.h"
 #include "core/imaging/GpuProbe.h"
@@ -1190,6 +1191,103 @@ void testAiSettingsAndRestorationEngine() {
   CHECK(!qwenJob.sizeParam.contains(QLatin1Char('x')));
 }
 
+void testColorAdjustmentEngineAndCalibration() {
+  using namespace xuandu;
+
+  // 1. HSB & CMYK conversion sanity
+  const HsbColor hsbBlue = rgbToHsb(23, 55, 135);
+  CHECK(hsbBlue.h > 215.0 && hsbBlue.h < 230.0);
+  CHECK(hsbBlue.s > 80.0 && hsbBlue.s < 86.0);
+  CHECK(hsbBlue.b > 50.0 && hsbBlue.b < 56.0);
+  const QColor rtBlue = hsbToRgb(hsbBlue);
+  CHECK(std::abs(rtBlue.red() - 23) <= 1 && std::abs(rtBlue.green() - 55) <= 1 &&
+        std::abs(rtBlue.blue() - 135) <= 1);
+
+  const CmykColor cmykBlue = rgbToCmyk(23, 55, 135);
+  CHECK(cmykBlue.c > 70.0 && cmykBlue.m > 55.0 && cmykBlue.y < 35.0);
+  CHECK(!activeCmykProfileDescription().isEmpty());
+
+  // 2. Curves monotone cubic spline (black point output = 10, matching PS workflow!)
+  const auto blackLiftLut = evaluateCurveLut({{0, 10}, {255, 255}});
+  CHECK(std::abs(blackLiftLut[0] - (10.0f / 255.0f)) < 1e-4f);
+  CHECK(std::abs(blackLiftLut[255] - 1.0f) < 1e-4f);
+  CHECK(blackLiftLut[128] > 0.5f);
+
+  // 3. Brightness/Contrast + Hue/Saturation channel isolation + Selective Color
+  ColorAdjustmentStack stack = createStandardCalibrationStack();
+  CHECK(stack.layers.size() == 4);
+  CHECK(!stack.hasActiveEffect());  // All identity initially
+
+  // Lift black point to 10 in Curves
+  stack.layers[0].curves.points(CurveChannel::Rgb) = {{0, 10}, {255, 255}};
+  // Brightness +10
+  stack.layers[1].brightnessContrast.brightness = 10;
+  // Shift Blues Hue by +12° and Saturation -15% (must affect blue swatch, NOT red swatch)
+  stack.layers[2].hueSaturation.channel(HueSatChannel::Blues).hue = 12;
+  stack.layers[2].hueSaturation.channel(HueSatChannel::Blues).saturation = -15;
+  // Selective Color: in Blues reduce Cyan by -20%, in Blacks add Black +15%
+  stack.layers[3].selectiveColor.channel(SelectiveColorChannel::Blues).cyan = -20;
+  stack.layers[3].selectiveColor.channel(SelectiveColorChannel::Blacks).black = 15;
+  CHECK(stack.hasActiveEffect());
+
+  const QColor adjBlue = applyColorAdjustmentStackToColor(QColor(23, 55, 135), stack);
+  const HsbColor adjBlueHsb = rgbToHsb(
+      static_cast<std::uint8_t>(adjBlue.red()),
+      static_cast<std::uint8_t>(adjBlue.green()),
+      static_cast<std::uint8_t>(adjBlue.blue()));
+  CHECK(adjBlueHsb.h > hsbBlue.h + 5.0);  // Hue shifted toward purple-blue (237°)
+  CHECK(adjBlueHsb.s < hsbBlue.s);        // Saturation lowered
+
+  // Pure red should NOT shift hue because Blues Hue/Sat and Blues Selective Color target Blues
+  ColorAdjustmentStack blueOnly;
+  blueOnly.layers.push_back(stack.layers[2]);
+  const QColor pureRedOut = applyColorAdjustmentStackToColor(QColor(210, 30, 30), blueOnly);
+  CHECK(std::abs(pureRedOut.red() - 210) <= 1 && std::abs(pureRedOut.green() - 30) <= 1 &&
+        std::abs(pureRedOut.blue() - 30) <= 1);
+
+  // 4. 33x33x33 3D LUT matches exact pixel evaluation closely
+  const DisplayColorLut adjLut = buildColorAdjustmentLut(stack);
+  CHECK(adjLut.isValid());
+  QImage probe(2, 1, QImage::Format_ARGB32_Premultiplied);
+  probe.setPixelColor(0, 0, QColor(23, 55, 135, 255));
+  probe.setPixelColor(1, 0, QColor(210, 175, 45, 255));
+  const QColor exact1 = applyColorAdjustmentStackToColor(QColor(210, 175, 45), stack);
+  adjLut.applyToPremulImage(probe);
+  CHECK(std::abs(probe.pixelColor(0, 0).red() - adjBlue.red()) <= 3);
+  CHECK(std::abs(probe.pixelColor(0, 0).green() - adjBlue.green()) <= 3);
+  CHECK(std::abs(probe.pixelColor(0, 0).blue() - adjBlue.blue()) <= 3);
+  CHECK(std::abs(probe.pixelColor(1, 0).red() - exact1.red()) <= 3);
+
+  // 5. Color card tolerance evaluation (0%..2%)
+  ColorSamplerPoint targetPin;
+  targetPin.index = 1;
+  targetPin.label = QStringLiteral("色卡 a");
+  targetPin.hasTarget = true;
+  targetPin.targetCmyk = rgbToCmyk(
+      static_cast<std::uint8_t>(adjBlue.red()),
+      static_cast<std::uint8_t>(adjBlue.green()),
+      static_cast<std::uint8_t>(adjBlue.blue()));
+  targetPin.targetHsb = adjBlueHsb;
+  const SampledColorReading passRead =
+      evaluateSampledColorReading(QColor(23, 55, 135), QPointF(10, 10), stack, &targetPin, 2.0);
+  CHECK(passRead.valid && passRead.hasTarget && passRead.withinTolerance);
+  CHECK(passRead.maxCmykDeltaPct <= 0.1);
+
+  // Preview disabled -> original color fails tolerance against adjusted target
+  stack.previewEnabled = false;
+  const SampledColorReading origRead =
+      evaluateSampledColorReading(QColor(23, 55, 135), QPointF(10, 10), stack, &targetPin, 2.0);
+  CHECK(origRead.valid && !origRead.withinTolerance);
+  stack.previewEnabled = true;
+
+  // 6. Preset JSON serialization round-trip
+  const QJsonObject json = serializeColorAdjustmentStack(stack);
+  ColorAdjustmentStack roundTrip;
+  QString deserErr;
+  CHECK(deserializeColorAdjustmentStack(json, roundTrip, &deserErr));
+  CHECK(roundTrip == stack);
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1204,6 +1302,7 @@ int main(int argc, char* argv[]) {
   testViewportResamplerAndConsistency();
   testIccColorManagementAndTiledPyramid();
   testAiSettingsAndRestorationEngine();
+  testColorAdjustmentEngineAndCalibration();
   if (xuandu_test::gFailures > 0) {
     std::cerr << xuandu_test::gFailures << " imaging check(s) failed.\n";
     return EXIT_FAILURE;

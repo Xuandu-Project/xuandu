@@ -17,6 +17,8 @@ enum class PaintingActiveTool {
   CloneStamp,
   SpotHealing,
   AiRestoration,
+  ColorCalibration,
+  Eyedropper,
 };
 
 enum class PaintingLayerKind {

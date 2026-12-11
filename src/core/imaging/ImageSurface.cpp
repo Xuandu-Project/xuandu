@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "core/imaging/ColorAdjustmentEngine.h"
 #include "core/imaging/SelectionMask.h"
 #include "core/imaging/ViewportResampler.h"
 #include "core/threading/ParallelFor.h"
@@ -438,6 +439,56 @@ std::shared_ptr<const ImageSurface> ImageSurface::fromMaskedTiledSurface(
     return nullptr;
   }
   return ImageSurface::fromTiledPyramid(std::move(derivedPyramid), source->format());
+}
+
+std::shared_ptr<const ImageSurface> ImageSurface::fromColorAdjustedSurface(
+    std::shared_ptr<const ImageSurface> source,
+    const ColorAdjustmentStack& stack) {
+  if (!source || !source->isValid() || !stack.hasActiveEffect()) {
+    return source;
+  }
+
+  if (source->isTiled()) {
+    auto srcPyramid = source->tiledPyramid();
+    if (!srcPyramid) {
+      return source;
+    }
+    QImage newOverview = source->overviewImage().copy();
+    applyColorAdjustmentStackToPremulImage(newOverview, stack);
+
+    auto level0Producer = [source, stack](int tx, int ty) -> QImage {
+      QImage tile = source->getTileSync(TileKey{0, tx, ty});
+      if (tile.isNull()) {
+        return {};
+      }
+      QImage out = tile.copy();
+      applyColorAdjustmentStackToPremulImage(out, stack);
+      return out;
+    };
+
+    auto derivedPyramid = TiledImagePyramid::createDerived(
+        srcPyramid->width(),
+        srcPyramid->height(),
+        srcPyramid->overviewLevel(),
+        std::move(newOverview),
+        std::move(level0Producer),
+        srcPyramid->filePath(),
+        source->fileSizeBytes());
+    if (!derivedPyramid) {
+      return source;
+    }
+    return ImageSurface::fromTiledPyramid(std::move(derivedPyramid), source->format());
+  }
+
+  QImage img = source->fullImage().copy();
+  applyColorAdjustmentStackToPremulImage(img, stack);
+  return fromDecodedImage(
+      std::move(img),
+      source->originalWidth(),
+      source->originalHeight(),
+      source->isProxy(),
+      source->format(),
+      source->fileSizeBytes());
 }
 
 QImage ImageSurface::getTileCached(const TileKey& key) const {

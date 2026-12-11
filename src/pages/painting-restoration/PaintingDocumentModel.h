@@ -10,6 +10,7 @@
 
 #include "core/imaging/AiRestorationEngine.h"
 #include "core/imaging/CloneStampEngine.h"
+#include "core/imaging/ColorAdjustmentEngine.h"
 #include "core/imaging/ColorRangeEngine.h"
 #include "core/imaging/ImageLoader.h"
 #include "core/imaging/ImageSurface.h"
@@ -69,6 +70,7 @@ struct PaintingDocumentSnapshot {
   PaintingSelectionState selection;
   std::shared_ptr<const SelectionMask> selectionMask;
   FloatingSelectionState floatingSelection;
+  ColorAdjustmentStack colorAdjustments;
 };
 
 struct HistoryEntry {
@@ -156,6 +158,50 @@ class PaintingDocumentModel {
       const ComposedAiRestorationPatch& patch,
       const QString& historyLabel = QStringLiteral("AI 自动修复"));
 
+  // Non-destructive manual color calibration adjustment stack & color-card sampler API
+  const ColorAdjustmentStack& colorAdjustments() const { return present_.colorAdjustments; }
+  void setColorAdjustmentPreviewEnabled(bool enabled);
+  QString addColorAdjustmentLayer(ColorAdjustmentType type);
+  void loadStandardCalibrationStack();
+  bool replaceColorAdjustmentStack(
+      ColorAdjustmentStack stack,
+      const QString& historyLabel = QStringLiteral("加载校色预设"));
+  bool previewColorAdjustmentLayer(const ColorAdjustmentLayer& updatedLayer);
+  bool commitColorAdjustmentLayer(
+      const ColorAdjustmentLayer& beforeLayer,
+      const ColorAdjustmentLayer& afterLayer,
+      const QString& historyLabel = QStringLiteral("调整校色参数"));
+  bool setColorAdjustmentLayerEnabled(const QString& layerId, bool enabled);
+  bool moveColorAdjustmentLayer(const QString& layerId, int delta);
+  bool removeColorAdjustmentLayer(const QString& layerId);
+  bool clearColorAdjustments();
+  bool bakeColorAdjustmentsToActiveLayer();
+
+  // Exact pixel sampling & histogram for Eyedropper / Color Card verification (works on tiled BigTIFFs)
+  QColor sampleRawCanvasColor(
+      const QPointF& canvasPos,
+      EyedropperSampleSize sampleSize = EyedropperSampleSize::Average5x5) const;
+  SampledColorReading sampleCanvasReading(
+      const QPointF& canvasPos,
+      EyedropperSampleSize sampleSize = EyedropperSampleSize::Average5x5,
+      const ColorSamplerPoint* target = nullptr,
+      double tolerancePct = 2.0) const;
+  std::array<int, 256> computeActiveLayerHistogram() const;
+
+  // Fixed color-card sampler pins (#1..#8)
+  const std::vector<ColorSamplerPoint>& colorSamplers() const { return colorSamplers_; }
+  int addColorSampler(const QPointF& canvasPos);
+  bool moveColorSampler(int index, const QPointF& canvasPos);
+  bool updateColorSamplerTarget(
+      int index,
+      const QString& label,
+      bool hasTarget,
+      const CmykColor& targetCmyk,
+      const HsbColor& targetHsb,
+      const QColor& displayColor);
+  bool removeColorSampler(int index);
+  void clearColorSamplers();
+
   // Photoshop Move Tool operations (move layer or selected pixels, Alt-duplicate, canvas alignment)
   bool moveActiveContent(int dx, int dy, bool duplicate = false);
   bool alignActiveContent(MoveAlignMode mode);
@@ -194,6 +240,7 @@ class PaintingDocumentModel {
   PaintingDocumentSnapshot present_;
   std::vector<HistoryEntry> undoStack_;
   std::vector<HistoryEntry> redoStack_;
+  std::vector<ColorSamplerPoint> colorSamplers_;
 };
 
 }  // namespace xuandu
