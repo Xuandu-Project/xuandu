@@ -1,3 +1,5 @@
+#include <QFile>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
 #include <QString>
@@ -13,8 +15,13 @@
 #include "core/imaging/ColorManagement.h"
 #include "core/imaging/ColorRangeEngine.h"
 #include "core/imaging/ImageSurface.h"
+#include "core/imaging/ImageExporter.h"
 #include "core/imaging/TiledImagePyramid.h"
+#include "core/io/Lz4Codec.h"
+#include "core/io/YunhuaTileStore.h"
+#include "pages/painting-restoration/BackgroundSaveManager.h"
 #include "pages/painting-restoration/PaintingDocumentModel.h"
+#include "pages/painting-restoration/YunhuaProjectSerializer.h"
 #include "pages/painting-restoration/PaintingLayoutMetrics.h"
 #include "pages/painting-restoration/ViewportCamera.h"
 
@@ -652,6 +659,523 @@ void testManualColorCalibrationDocumentFlow() {
   CHECK(afterTiledPx.red() > beforeTiledPx.red() || afterTiledPx.green() > beforeTiledPx.green());
 }
 
+void testPhotoshopLayerAndGroupLogic() {
+  using namespace xuandu;
+
+  // Build two distinct layers: bottom = solid red (200, 40, 40), top = solid blue (40, 80, 220)
+  QImage redImg(100, 100, QImage::Format_ARGB32_Premultiplied);
+  redImg.fill(QColor(200, 40, 40, 255));
+  QImage blueImg(100, 100, QImage::Format_ARGB32_Premultiplied);
+  blueImg.fill(QColor(40, 80, 220, 255));
+
+  auto redSurf = ImageSurface::fromDecodedImage(redImg, 100, 100, false, QStringLiteral("png"), 512);
+  auto blueSurf = ImageSurface::fromDecodedImage(blueImg, 100, 100, false, QStringLiteral("png"), 512);
+
+  PaintingDocumentModel doc;
+  ImageLoadResult r1;
+  r1.displayName = QStringLiteral("底层红");
+  r1.surface = redSurf;
+  ImageLoadResult r2;
+  r2.displayName = QStringLiteral("顶层蓝");
+  r2.surface = blueSurf;
+  CHECK(doc.appendImageLayers({r1, r2}) == 2);
+
+  const QString redId = doc.groups()[0].layers[0].id;
+  const QString blueId = doc.groups()[0].layers[1].id;
+
+  // 1. Multi-layer compositing: top blue covers bottom red
+  QPoint off;
+  auto comp1 = doc.buildCompositeDisplaySurface(off);
+  CHECK(comp1 != nullptr && comp1->fullImage().pixelColor(50, 50) == QColor(40, 80, 220, 255));
+
+  // 2. Opacity 50% blends top blue over bottom red
+  CHECK(doc.setLayerOpacity(blueId, 50));
+  auto compHalf = doc.buildCompositeDisplaySurface(off);
+  const QColor halfPx = compHalf->fullImage().pixelColor(50, 50);
+  CHECK(halfPx.red() > 95 && halfPx.red() < 145 && halfPx.blue() > 110 && halfPx.blue() < 155);
+
+  // 3. Blend mode Multiply darkens both channels
+  CHECK(doc.setLayerOpacity(blueId, 100));
+  CHECK(doc.setLayerBlendMode(blueId, LayerBlendMode::Multiply));
+  auto compMul = doc.buildCompositeDisplaySurface(off);
+  const QColor mulPx = compMul->fullImage().pixelColor(50, 50);
+  CHECK(mulPx.red() < 45 && mulPx.blue() < 45);
+  CHECK(doc.setLayerBlendMode(blueId, LayerBlendMode::Normal));
+
+  // 4. Visibility & Solo toggle
+  CHECK(doc.setLayerVisible(blueId, false));
+  auto compHiddenTop = doc.buildCompositeDisplaySurface(off);
+  CHECK(compHiddenTop->fullImage().pixelColor(50, 50) == QColor(200, 40, 40, 255));
+  CHECK(doc.soloLayerVisibility(blueId));
+  CHECK(doc.isLayerEffectivelyVisible(blueId) && !doc.isLayerEffectivelyVisible(redId));
+  // Calling solo again restores all layers visible
+  CHECK(doc.soloLayerVisibility(blueId));
+  CHECK(doc.isLayerEffectivelyVisible(blueId) && doc.isLayerEffectivelyVisible(redId));
+
+  // 5. Lock protection: locked layer blocks move & delete, unlocking re-enables
+  CHECK(doc.setLayerLocked(blueId, true));
+  CHECK(doc.isLayerEffectivelyLocked(blueId));
+  CHECK(!doc.moveActiveContent(10, 10, false));
+  CHECK(!doc.deleteLayers({blueId}));
+  CHECK(doc.setLayerLocked(blueId, false));
+  CHECK(doc.moveActiveContent(10, 0, false));
+  CHECK(doc.undo());
+
+  // 6. Rename & Arrange (StepBackward moves blue below red -> red now on top!)
+  CHECK(doc.renameLayer(blueId, QStringLiteral("青蓝罩染")));
+  CHECK(doc.findLayerById(blueId)->name == QStringLiteral("青蓝罩染"));
+  CHECK(doc.arrangeSelectedLayers(LayerArrangeAction::StepBackward));
+  CHECK(doc.groups()[0].layers[0].id == blueId && doc.groups()[0].layers[1].id == redId);
+  auto compSwapped = doc.buildCompositeDisplaySurface(off);
+  CHECK(compSwapped->fullImage().pixelColor(50, 50) == QColor(200, 40, 40, 255));
+  CHECK(doc.arrangeSelectedLayers(LayerArrangeAction::BringToFront));
+  CHECK(doc.groups()[0].layers[1].id == blueId);
+
+  // 7. Stamp Visible (Ctrl+Alt+Shift+E) preserves original 2 layers & adds merged 3rd layer
+  CHECK(doc.stampVisibleLayers());
+  CHECK(doc.layerCount() == 3);
+  CHECK(doc.undo());
+  CHECK(doc.layerCount() == 2);
+
+  // 8. Group operations: Ctrl+G group, group visibility/opacity/lock, rename, moveGroup, ungroup, deleteGroup
+  doc.selectLayer(blueId);
+  const auto* grp2 = doc.createNewGroup(true);
+  CHECK(grp2 != nullptr && doc.groupCount() == 2);
+  const QString g2Id = grp2->id;
+  CHECK(doc.renameGroup(g2Id, QStringLiteral("修补组")));
+  CHECK(doc.findGroupById(g2Id)->label == QStringLiteral("修补组"));
+
+  // Hiding group hides its child layer in composite!
+  CHECK(doc.setGroupVisible(g2Id, false));
+  CHECK(!doc.isLayerEffectivelyVisible(blueId));
+  auto compGrpHidden = doc.buildCompositeDisplaySurface(off);
+  CHECK(compGrpHidden->fullImage().pixelColor(50, 50) == QColor(200, 40, 40, 255));
+  CHECK(doc.setGroupVisible(g2Id, true));
+
+  // Group opacity 50% isolates & blends group
+  CHECK(doc.setGroupOpacity(g2Id, 50));
+  auto compGrpHalf = doc.buildCompositeDisplaySurface(off);
+  CHECK(compGrpHalf->fullImage().pixelColor(50, 50).red() > 95);
+  CHECK(doc.setGroupOpacity(g2Id, 100));
+
+  // Group lock protects child layers
+  CHECK(doc.setGroupLocked(g2Id, true));
+  CHECK(doc.isLayerEffectivelyLocked(blueId));
+  CHECK(!doc.deleteGroup(g2Id, true));
+  CHECK(doc.setGroupLocked(g2Id, false));
+
+  // Move group order (g2 -> index 0, so g1 red is now above g2 blue!)
+  CHECK(doc.moveGroup(g2Id, 0));
+  CHECK(doc.groups()[0].id == g2Id);
+  CHECK(doc.buildCompositeDisplaySurface(off)->fullImage().pixelColor(50, 50) ==
+        QColor(200, 40, 40, 255));
+  CHECK(doc.moveGroup(g2Id, 1));
+
+  // Ungroup (Ctrl+Shift+G) releases blue back into group 1
+  CHECK(doc.ungroupLayers(g2Id));
+  CHECK(doc.groupCount() == 1 && doc.groups()[0].layers.size() == 2);
+
+  // 9. Merge Down (Ctrl+E) combines blue over red into 1 layer, undo restores both
+  doc.selectLayer(blueId);
+  CHECK(doc.canMergeDownOrSelected());
+  CHECK(doc.mergeDownOrSelected());
+  CHECK(doc.layerCount() == 1);
+  CHECK(doc.activeLayer()->surface->fullImage().pixelColor(50, 50) == QColor(40, 80, 220, 255));
+  CHECK(doc.undo());
+  CHECK(doc.layerCount() == 2);
+
+  // 10. Merge Visible preserves hidden layers; Flatten Image removes hidden layers
+  CHECK(doc.setLayerVisible(redId, false));
+  CHECK(doc.mergeVisibleLayers());
+  CHECK(doc.layerCount() == 2);  // hidden red + merged blue
+  CHECK(doc.flattenImage());
+  CHECK(doc.layerCount() == 1 && doc.groupCount() == 1);
+  CHECK(doc.activeLayer()->name == QStringLiteral("背景"));
+}
+
+void testYunhuaProjectRoundTripAndExport() {
+  using namespace xuandu;
+
+  QTemporaryDir tempDir;
+  CHECK(tempDir.isValid());
+
+  // 1. Direct Lz4Codec + YunhuaTileStore dual-slot superblock, append-only commit & crash fallback
+  {
+    QByteArray sample(4096, '\0');
+    for (int i = 0; i < sample.size(); ++i) {
+      sample[i] = static_cast<char>((i / 7) & 0xff);
+    }
+    const QByteArray compressed = lz4CompressBlock(sample.constData(), static_cast<std::size_t>(sample.size()));
+    CHECK(!compressed.isEmpty() && compressed.size() < sample.size());
+    QByteArray roundTrip(sample.size(), '\0');
+    CHECK(lz4DecompressBlock(
+        compressed.constData(),
+        static_cast<std::size_t>(compressed.size()),
+        roundTrip.data(),
+        static_cast<std::size_t>(roundTrip.size())));
+    CHECK(roundTrip == sample);
+
+    QImage tileImg(128, 96, QImage::Format_ARGB32_Premultiplied);
+    for (int y = 0; y < tileImg.height(); ++y) {
+      auto* row = reinterpret_cast<QRgb*>(tileImg.scanLine(y));
+      for (int x = 0; x < tileImg.width(); ++x) {
+        row[x] = qRgba((x * 2) & 0xff, (y * 2) & 0xff, 180, 255);
+      }
+    }
+    const QByteArray tileComp = compressBgraDeltaLz4(
+        tileImg.constBits(), tileImg.width(), tileImg.height(), static_cast<int>(tileImg.bytesPerLine()));
+    CHECK(!tileComp.isEmpty());
+    QImage tileDec(128, 96, QImage::Format_ARGB32_Premultiplied);
+    CHECK(decompressBgraDeltaLz4(
+        tileComp.constData(),
+        static_cast<std::size_t>(tileComp.size()),
+        tileDec.bits(),
+        tileDec.width(),
+        tileDec.height(),
+        static_cast<int>(tileDec.bytesPerLine())));
+    CHECK(tileDec == tileImg);
+  }
+
+  const QString storePath = tempDir.filePath(QStringLiteral("块存储测试.yunhua"));
+  YunhuaChunkRef chunk1;
+  YunhuaChunkRef chunk2;
+  {
+    YunhuaTileStoreWriter w;
+    CHECK(w.openCreateNew(storePath));
+    CHECK(w.appendBlobAutoCompress(QByteArray("第一代数据内容123456"), chunk1));
+    YunhuaSuperblock sb;
+    CHECK(w.commit(QByteArray("{\"gen\":1}"), chunk1.storedSize, &sb));
+    CHECK(sb.generation == 1 && sb.activeSlot == 0);
+  }
+  {
+    // Open reader concurrently while appending generation 2 (verifies shared read/write on Windows!)
+    YunhuaTileStoreReader concurrentReader;
+    CHECK(concurrentReader.open(storePath));
+    CHECK(concurrentReader.superblock().generation == 1);
+
+    YunhuaTileStoreWriter w;
+    CHECK(w.openForAppend(storePath));
+    CHECK(w.baseSuperblock().generation == 1);
+    CHECK(w.appendBlobAutoCompress(QByteArray("第二代增量数据ABCDEF"), chunk2));
+    YunhuaSuperblock sb2;
+    CHECK(w.commit(QByteArray("{\"gen\":2}"), chunk1.storedSize + chunk2.storedSize, &sb2));
+    CHECK(sb2.generation == 2 && sb2.activeSlot == 1);
+
+    // Original reader still reads generation 1 chunk cleanly with zero error
+    QByteArray readBack1;
+    CHECK(concurrentReader.readChunkBytes(chunk1, readBack1));
+    CHECK(readBack1 == QByteArray("第一代数据内容123456"));
+  }
+  {
+    YunhuaTileStoreReader r;
+    CHECK(r.open(storePath));
+    CHECK(r.superblock().generation == 2 && r.superblock().activeSlot == 1);
+    QByteArray out1, out2, man;
+    CHECK(r.readChunkBytes(chunk1, out1) && out1 == QByteArray("第一代数据内容123456"));
+    CHECK(r.readChunkBytes(chunk2, out2) && out2 == QByteArray("第二代增量数据ABCDEF"));
+    CHECK(r.readManifestJson(man) && man == QByteArray("{\"gen\":2}"));
+  }
+  {
+    // Simulate power loss corrupting superblock slot 1 -> reader must recover slot 0 (generation 1)!
+    QFile f(storePath);
+    CHECK(f.open(QIODevice::ReadWrite));
+    CHECK(f.seek(static_cast<qint64>(kYunhuaSuperblockSlotSize + 16)));
+    CHECK(f.write("CORRUPT!", 8) == 8);
+    f.close();
+
+    YunhuaTileStoreReader recovered;
+    CHECK(recovered.open(storePath));
+    CHECK(recovered.superblock().generation == 1 && recovered.superblock().activeSlot == 0);
+    QByteArray man;
+    CHECK(recovered.readManifestJson(man) && man == QByteArray("{\"gen\":1}"));
+  }
+
+  // 2. Full .yunhua v2 project round-trip: normal layer + tiled BigTIFF + groups + blend/opacity/lock +
+  //    non-destructive color adjustments + color card pins + active selection mask + incremental saves!
+  const QString srcTifPath = tempDir.filePath(QStringLiteral("原大画.tif"));
+  CHECK(writeTestTiffRgb8(srcTifPath, 1024, 768, true, {}));
+  auto pyr = TiledImagePyramid::openTiff(srcTifPath);
+  CHECK(pyr != nullptr);
+  auto tiledSurf = ImageSurface::fromTiledPyramid(pyr, QStringLiteral("tif"));
+  CHECK(tiledSurf != nullptr && tiledSurf->isTiled());
+
+  QImage overlayImg(200, 150, QImage::Format_ARGB32_Premultiplied);
+  overlayImg.fill(QColor(30, 120, 210, 255));
+  auto overlaySurf =
+      ImageSurface::fromDecodedImage(overlayImg, 200, 150, false, QStringLiteral("png"), 256);
+
+  PaintingDocumentModel doc;
+  ImageLoadResult r1;
+  r1.sourcePath = srcTifPath;
+  r1.displayName = QStringLiteral("分块底图");
+  r1.surface = tiledSurf;
+  ImageLoadResult r2;
+  r2.displayName = QStringLiteral("局部修补层");
+  r2.surface = overlaySurf;
+  CHECK(doc.appendImageLayers({r1, r2}) == 2);
+
+  const QString baseId = doc.groups()[0].layers[0].id;
+  const QString ovId = doc.groups()[0].layers[1].id;
+  CHECK(doc.setLayerOpacity(ovId, 65));
+  CHECK(doc.setLayerBlendMode(ovId, LayerBlendMode::Multiply));
+  CHECK(doc.setLayerLocked(baseId, true));
+  doc.selectLayer(ovId);
+  const auto* g2 = doc.createNewGroup(true);
+  CHECK(g2 != nullptr);
+  CHECK(doc.renameGroup(g2->id, QStringLiteral("修补组")));
+  CHECK(doc.setGroupOpacity(g2->id, 80));
+
+  // Add non-destructive color calibration stack + color card pin
+  doc.loadStandardCalibrationStack();
+  ColorAdjustmentLayer bcBefore = doc.colorAdjustments().layers[1];
+  ColorAdjustmentLayer bcAfter = bcBefore;
+  bcAfter.brightnessContrast.brightness = 25;
+  CHECK(doc.previewColorAdjustmentLayer(bcAfter));
+  CHECK(doc.commitColorAdjustmentLayer(bcBefore, bcAfter));
+  const int pin1 = doc.addColorSampler(QPointF(120, 120));
+  CHECK(pin1 == 1);
+  CHECK(doc.updateColorSamplerTarget(
+      1, QStringLiteral("色卡 a"), true, {96, 95, 22, 0}, {237, 67, 50}, QColor(42, 48, 128)));
+
+  // Active selection mask
+  CHECK(doc.applyLassoPolygon(
+      {QPointF(50, 50), QPointF(150, 50), QPointF(150, 150), QPointF(50, 150)},
+      LassoSelectionMode::Replace,
+      false,
+      0));
+
+  const QColor expectedTiledPx =
+      tiledSurf->readRegion(QRect(500, 500, 1, 1)).pixelColor(0, 0);
+
+  const QString projPath = tempDir.filePath(QStringLiteral("古画完整单文件.yunhua"));
+  QString ioErr;
+  YunhuaSaveSession firstSession;
+  YunhuaSaveStats firstStats;
+  CHECK(saveYunhuaProject(
+      doc.exportSnapshotForSave(),
+      doc.colorSamplers(),
+      projPath,
+      {},
+      &ioErr,
+      &firstSession,
+      &firstStats));
+  CHECK(ioErr.isEmpty());
+  CHECK(!firstStats.incrementalAppend && firstStats.generation == 1 && firstStats.tilesEncoded >= 4);
+
+  // Release original pyramid and DELETE the original source TIF file to PROVE 100% self-contained single-file!
+  r1.surface.reset();
+  pyr.reset();
+  tiledSurf.reset();
+  doc.loadFromProjectSnapshot({}, {});
+  CHECK(QFile::remove(srcTifPath));
+  CHECK(!QFileInfo::exists(srcTifPath));
+
+  LoadedYunhuaProject loaded;
+  CHECK(loadYunhuaProject(projPath, loaded, {}, &ioErr));
+  CHECK(ioErr.isEmpty());
+  CHECK(loaded.saveSession != nullptr && loaded.saveSession->generation == 1);
+
+  PaintingDocumentModel restored;
+  restored.loadFromProjectSnapshot(std::move(loaded.snapshot), std::move(loaded.colorSamplers));
+  CHECK(restored.groupCount() == 2);
+  CHECK(restored.layerCount() == 2);
+  CHECK(restored.groups()[1].label == QStringLiteral("修补组"));
+  CHECK(restored.groups()[1].opacity == 80);
+
+  const auto* rBase = restored.findLayerById(baseId);
+  const auto* rOv = restored.findLayerById(ovId);
+  CHECK(rBase != nullptr && rBase->locked && rBase->surface != nullptr && rBase->surface->isTiled());
+  CHECK(rOv != nullptr && rOv->opacity == 65 && rOv->blendMode == LayerBlendMode::Multiply);
+  CHECK(rBase->surface->readRegion(QRect(500, 500, 1, 1)).pixelColor(0, 0) == expectedTiledPx);
+  CHECK(restored.colorAdjustments().layers.size() == 4);
+  CHECK(restored.colorAdjustments().layers[1].brightnessContrast.brightness == 25);
+  CHECK(restored.colorSamplers().size() == 1 &&
+        restored.colorSamplers()[0].label == QStringLiteral("色卡 a"));
+  CHECK(restored.hasPixelSelection());
+
+  // 2b. Incremental Append-Only save: unlock base, edit ONLY 1 tile (80,80), verify ONLY 1 tile is encoded!
+  CHECK(restored.setLayerLocked(baseId, false));
+  restored.selectLayer(baseId);
+  QImage patchImg(32, 32, QImage::Format_ARGB32_Premultiplied);
+  patchImg.fill(QColor(220, 40, 60, 255));
+  CloneStrokePatch patch;
+  patch.dirtyRect = QRect(80, 80, 32, 32);
+  patch.patchedRegion = patchImg;
+  CHECK(restored.commitLayerPatch(baseId, patch));
+
+  YunhuaSaveStats incStats;
+  CHECK(saveYunhuaProject(
+      restored.exportSnapshotForSave(),
+      restored.colorSamplers(),
+      projPath,
+      {},
+      &ioErr,
+      loaded.saveSession.get(),
+      &incStats));
+  CHECK(ioErr.isEmpty());
+  CHECK(incStats.incrementalAppend);
+  CHECK(incStats.generation == 2);
+  CHECK(incStats.tilesEncoded == 1);   // ONLY the single modified 512x512 tile was compressed & appended!
+  CHECK(incStats.tilesReused >= 4);    // 3 untouched base tiles + 1 untouched overlay tile reused with zero I/O!
+
+  // Re-open generation 2 and verify BOTH the newly edited pixel and untouched pixels!
+  LoadedYunhuaProject loadedGen2;
+  CHECK(loadYunhuaProject(projPath, loadedGen2, {}, &ioErr));
+  CHECK(loadedGen2.saveSession != nullptr && loadedGen2.saveSession->generation == 2);
+  PaintingDocumentModel restoredGen2;
+  restoredGen2.loadFromProjectSnapshot(std::move(loadedGen2.snapshot), std::move(loadedGen2.colorSamplers));
+  const auto* rBase2 = restoredGen2.findLayerById(baseId);
+  CHECK(rBase2 != nullptr && rBase2->surface != nullptr);
+  CHECK(rBase2->surface->readRegion(QRect(90, 90, 1, 1)).pixelColor(0, 0) == QColor(220, 40, 60, 255));
+  CHECK(rBase2->surface->readRegion(QRect(700, 600, 1, 1)).pixelColor(0, 0).alpha() == 255);
+
+  // 2c. Zero-reencode Save-As: copies unchanged compressed tiles verbatim without re-encoding!
+  const QString saveAsPath = tempDir.filePath(QStringLiteral("另存为紧凑副本.yunhua"));
+  YunhuaSaveStats saveAsStats;
+  CHECK(saveYunhuaProject(
+      restoredGen2.exportSnapshotForSave(),
+      restoredGen2.colorSamplers(),
+      saveAsPath,
+      {},
+      &ioErr,
+      loadedGen2.saveSession.get(),
+      &saveAsStats));
+  CHECK(!saveAsStats.incrementalAppend);
+  CHECK(saveAsStats.generation == 1);
+  CHECK(saveAsStats.tilesEncoded == 0);
+  CHECK(saveAsStats.tilesCopiedRaw >= 5);
+
+  // 2d. BackgroundSaveManager non-blocking queue & session reuse
+  {
+    BackgroundSaveManager bg;
+    bg.resetSession(loadedGen2.saveSession);
+    bool gotSuccess = false;
+    bool gotIncremental = false;
+    QObject::connect(
+        &bg,
+        &BackgroundSaveManager::saveSucceeded,
+        [&](const QString&, std::uint64_t, bool inc, std::uint64_t) {
+          gotSuccess = true;
+          gotIncremental = inc;
+        });
+    bg.enqueueSave({restoredGen2.exportSnapshotForSave(), restoredGen2.colorSamplers(), saveAsPath, 7});
+    CHECK(bg.waitForIdle());
+    CHECK(gotSuccess && gotIncremental);
+  }
+
+  // 3. Export flattened image to PNG, JPG, and TIFF (with color adjustments baked!)
+  auto compSurf = restored.buildExportCompositeSurface();
+  CHECK(compSurf != nullptr && compSurf->isValid());
+
+  const QString pngOut = tempDir.filePath(QStringLiteral("export.png"));
+  const QString jpgOut = tempDir.filePath(QStringLiteral("export.jpg"));
+  const QString tifOut = tempDir.filePath(QStringLiteral("export.tif"));
+  CHECK(exportImageSurface(*compSurf, restored.colorAdjustments(), pngOut, ExportImageFormat::Png, 95, {}, &ioErr));
+  CHECK(exportImageSurface(*compSurf, restored.colorAdjustments(), jpgOut, ExportImageFormat::Jpeg, 92, {}, &ioErr));
+  CHECK(exportImageSurface(*compSurf, restored.colorAdjustments(), tifOut, ExportImageFormat::Tiff, 95, {}, &ioErr));
+
+  QImage pngLoaded(pngOut);
+  QImage jpgLoaded(jpgOut);
+  CHECK(!pngLoaded.isNull() && pngLoaded.size() == QSize(1024, 768));
+  CHECK(!jpgLoaded.isNull() && jpgLoaded.size() == QSize(1024, 768));
+  int tifW = 0;
+  int tifH = 0;
+  CHECK(TiledImagePyramid::probeTiffDimensions(tifOut, tifW, tifH));
+  CHECK(tifW == 1024 && tifH == 768);
+}
+
+void testMoveDragVisualLayersSeparation() {
+  using namespace xuandu;
+
+  // Build 3-layer stack in one 400x300 document (matching real selection copy/cut workflow):
+  //   Layer 1 (bottom): solid red 400x300
+  //   Layer 2 (middle): green 100x100 region copied via selection & moved to (50, 50)
+  //   Layer 3 (top):    blue  80x80   region copied via selection & moved to (70, 70)
+  PaintingDocumentModel doc;
+
+  QImage img1(400, 300, QImage::Format_ARGB32_Premultiplied);
+  img1.fill(QColor(220, 30, 30, 255));
+  {
+    QPainter p(&img1);
+    p.fillRect(0, 0, 100, 100, QColor(30, 200, 40, 255));
+    p.fillRect(200, 0, 80, 80, QColor(30, 60, 220, 255));
+  }
+  ImageLoadResult r1;
+  r1.displayName = QStringLiteral("原图.png");
+  r1.surface = ImageSurface::fromDecodedImage(img1, 400, 300, false, QStringLiteral("png"), 1024);
+  CHECK(doc.appendImageLayers({r1}) == 1);
+  const QString id1 = doc.activeLayer()->id;
+
+  // Create Layer 2 (green 100x100) via Layer Via Copy and move it to (50, 50)
+  CHECK(doc.applyLassoPolygon(
+      {{0.0, 0.0}, {100.0, 0.0}, {100.0, 100.0}, {0.0, 100.0}},
+      LassoSelectionMode::Replace,
+      false,
+      0));
+  CHECK(doc.layerViaSelection(false) != nullptr);
+  const QString id2 = doc.activeLayer()->id;
+  CHECK(id2 != id1);
+  CHECK(doc.moveActiveContent(50, 50, false));
+
+  // Create Layer 3 (blue 80x80) from Layer 1 via Layer Via Copy and move it to (70, 70)
+  doc.selectLayer(id1);
+  CHECK(doc.applyLassoPolygon(
+      {{200.0, 0.0}, {280.0, 0.0}, {280.0, 80.0}, {200.0, 80.0}},
+      LassoSelectionMode::Replace,
+      false,
+      0));
+  CHECK(doc.layerViaSelection(false) != nullptr);
+  const QString id3 = doc.activeLayer()->id;
+  CHECK(id3 != id1 && id3 != id2);
+  // Move Layer 3 to top of group (above Layer 2) and position at (70, 70)
+  CHECK(doc.arrangeSelectedLayers(LayerArrangeAction::BringToFront));
+  CHECK(doc.moveActiveContent(-130, 70, false));
+
+  // Restore Layer 1 to pure solid red so pixel assertions are unmistakable
+  QImage pureRed(400, 300, QImage::Format_ARGB32_Premultiplied);
+  pureRed.fill(QColor(220, 30, 30, 255));
+  CHECK(doc.commitLayerImage(id1, pureRed));
+
+  // 1. Middle layer active: below == Layer 1 (zero-copy!), active == Layer 2, above == Layer 3
+  doc.selectLayer(id2);
+  const MoveDragVisualLayers mid = doc.buildMoveDragVisualLayers();
+  CHECK(!mid.activeLayerLocked && mid.activeLayerVisible && mid.hasOtherVisibleLayers);
+  CHECK(mid.belowSurface == doc.findLayerById(id1)->surface);
+  CHECK(mid.belowOffset == QPoint(0, 0));
+  CHECK(mid.activeSurface == doc.findLayerById(id2)->surface);
+  CHECK(mid.activeOffset == QPoint(50, 50));
+  CHECK(!mid.aboveImage.isNull() && mid.aboveRectImg.contains(QPoint(80, 80)));
+  CHECK(mid.aboveImage.pixelColor(QPoint(80, 80) - mid.aboveRectImg.topLeft()) ==
+        QColor(30, 60, 220, 255));
+  // Transparent outside Layer 3's blue region
+  CHECK(mid.aboveImage.pixelColor(QPoint(10, 80) - mid.aboveRectImg.topLeft()).alpha() == 0);
+
+  // 2. Top layer active: below == composite(Layer 1 + Layer 2), above == null
+  doc.selectLayer(id3);
+  const MoveDragVisualLayers top = doc.buildMoveDragVisualLayers();
+  CHECK(top.hasOtherVisibleLayers && top.belowSurface != nullptr && top.aboveImage.isNull());
+  CHECK(top.belowSurface->readRegion(QRect(10, 10, 1, 1)).pixelColor(0, 0) ==
+        QColor(220, 30, 30, 255));
+  CHECK(top.belowSurface->readRegion(QRect(80, 80, 1, 1)).pixelColor(0, 0) ==
+        QColor(30, 200, 40, 255));
+
+  // 3. Bottom layer active: below == null, above == composite(Layer 2 + Layer 3)
+  doc.selectLayer(id1);
+  const MoveDragVisualLayers bot = doc.buildMoveDragVisualLayers();
+  CHECK(bot.hasOtherVisibleLayers && bot.belowSurface == nullptr && !bot.aboveImage.isNull());
+  CHECK(bot.aboveRectImg.contains(QPoint(55, 55)) && bot.aboveRectImg.contains(QPoint(80, 80)));
+  CHECK(bot.aboveImage.pixelColor(QPoint(55, 55) - bot.aboveRectImg.topLeft()) ==
+        QColor(30, 200, 40, 255));
+  CHECK(bot.aboveImage.pixelColor(QPoint(80, 80) - bot.aboveRectImg.topLeft()) ==
+        QColor(30, 60, 220, 255));
+
+  // 4. Locked active layer reports activeLayerLocked == true
+  CHECK(doc.setLayerLocked(id2, true));
+  doc.selectLayer(id2);
+  const MoveDragVisualLayers locked = doc.buildMoveDragVisualLayers();
+  CHECK(locked.activeLayerLocked);
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -663,6 +1187,9 @@ int main(int argc, char* argv[]) {
   testNamedHistoryLabels();
   testTiledColorRangeLayerViaCopyAndCut();
   testManualColorCalibrationDocumentFlow();
+  testPhotoshopLayerAndGroupLogic();
+  testYunhuaProjectRoundTripAndExport();
+  testMoveDragVisualLayersSeparation();
   if (xuandu_test::gFailures > 0) {
     std::cerr << xuandu_test::gFailures << " document check(s) failed.\n";
     return EXIT_FAILURE;

@@ -432,6 +432,66 @@ std::shared_ptr<TiledImagePyramid> TiledImagePyramid::createDerived(
   return pyr;
 }
 
+std::shared_ptr<TiledImagePyramid> TiledImagePyramid::openYunhuaTiles(
+    std::shared_ptr<const YunhuaTileStoreReader> storeReader,
+    std::unordered_map<std::uint64_t, YunhuaChunkRef> tileMap,
+    int width,
+    int height,
+    int overviewLevel,
+    QImage overviewImage,
+    QString sourceLabel,
+    std::int64_t fileSizeBytes) {
+  if (!storeReader || !storeReader->isOpen() || width <= 0 || height <= 0 ||
+      overviewImage.isNull()) {
+    return nullptr;
+  }
+
+  auto sharedMap = std::make_shared<const std::unordered_map<std::uint64_t, YunhuaChunkRef>>(
+      std::move(tileMap));
+
+  auto producer = [storeReader, sharedMap, width, height](int tx, int ty) -> QImage {
+    const int x0 = tx * kPyramidTileSize;
+    const int y0 = ty * kPyramidTileSize;
+    if (x0 < 0 || y0 < 0 || x0 >= width || y0 >= height) {
+      return {};
+    }
+    const int tw = std::min(kPyramidTileSize, width - x0);
+    const int th = std::min(kPyramidTileSize, height - y0);
+
+    const std::uint64_t packedKey =
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(ty)) << 32) |
+        static_cast<std::uint64_t>(static_cast<std::uint32_t>(tx));
+    const auto it = sharedMap->find(packedKey);
+    if (it == sharedMap->end()) {
+      // Sparse empty/fully-transparent tile: zero disk I/O!
+      QImage emptyTile(tw, th, QImage::Format_ARGB32_Premultiplied);
+      emptyTile.fill(Qt::transparent);
+      return emptyTile;
+    }
+
+    const YunhuaChunkRef& ref = it->second;
+    QImage tile(tw, th, QImage::Format_ARGB32_Premultiplied);
+    if (ref.width != static_cast<std::uint16_t>(tw) ||
+        ref.height != static_cast<std::uint16_t>(th)) {
+      tile.fill(Qt::transparent);
+      return tile;
+    }
+    if (!storeReader->readBgraTile(ref, tile.bits(), static_cast<int>(tile.bytesPerLine()))) {
+      tile.fill(Qt::transparent);
+    }
+    return tile;
+  };
+
+  return createDerived(
+      width,
+      height,
+      overviewLevel,
+      std::move(overviewImage),
+      std::move(producer),
+      std::move(sourceLabel),
+      fileSizeBytes);
+}
+
 QImage TiledImagePyramid::decodeRawBandToPremulArgb32(
     const std::uint8_t* rawBuf,
     int bandW,
@@ -988,32 +1048,66 @@ void TiledImagePyramid::requestTileAsync(
     return;
   }
   if (!tryGetCachedTile(key).isNull()) {
+    if (onTileReady && activeRequestGeneration() == generation) {
+      onTileReady(key);
+    }
     return;
   }
+
   {
     QMutexLocker lock(&pendingMutex_);
-    if (!pendingTiles_.insert(key).second) {
+    auto it = pendingTiles_.find(key);
+    if (it != pendingTiles_.end()) {
+      // Tile is already in flight: promote its generation/callback so rapid zoom bumps never
+      // lose the completion repaint notification for still-visible tiles.
+      if (generation >= it->second.generation) {
+        it->second.generation = generation;
+        it->second.onReady = std::move(onTileReady);
+      }
       return;
     }
+    pendingTiles_.emplace(key, PendingTileRequest{generation, std::move(onTileReady)});
   }
 
   auto weakSelf = weak_from_this();
-  tileWorkerPool()->start([weakSelf, key, generation, onReady = std::move(onTileReady)]() {
+  tileWorkerPool()->start([weakSelf, key]() {
     auto self = weakSelf.lock();
     if (!self) {
       return;
     }
-    bool decodedOk = false;
-    if (self->activeRequestGeneration() == generation) {
-      const QImage tile = self->getTileSync(key);
-      decodedOk = !tile.isNull();
-    }
+
     {
       QMutexLocker lock(&self->pendingMutex_);
-      self->pendingTiles_.erase(key);
+      auto it = self->pendingTiles_.find(key);
+      if (it == self->pendingTiles_.end()) {
+        return;
+      }
+      if (self->activeRequestGeneration() != it->second.generation) {
+        // Atomically drop stale request under pendingMutex_ so a concurrent newer request
+        // for the same tile cannot be lost between the generation check and erasure.
+        self->pendingTiles_.erase(it);
+        return;
+      }
     }
-    if (decodedOk && onReady && self->activeRequestGeneration() == generation) {
-      onReady(key);
+
+    const QImage tile = self->getTileSync(key);
+    const bool decodedOk = !tile.isNull();
+
+    std::uint64_t finalGen = 0;
+    std::function<void(const TileKey&)> readyCb;
+    {
+      QMutexLocker lock(&self->pendingMutex_);
+      auto it = self->pendingTiles_.find(key);
+      if (it == self->pendingTiles_.end()) {
+        return;
+      }
+      finalGen = it->second.generation;
+      readyCb = std::move(it->second.onReady);
+      self->pendingTiles_.erase(it);
+    }
+
+    if (decodedOk && readyCb && self->activeRequestGeneration() == finalGen) {
+      readyCb(key);
     }
   });
 }

@@ -33,6 +33,10 @@ add_library(xuandu_core STATIC
   src/core/config/AiSettings.cpp
   src/core/config/MemoryBudget.h
   src/core/config/MemoryBudget.cpp
+  src/core/io/Lz4Codec.h
+  src/core/io/Lz4Codec.cpp
+  src/core/io/YunhuaTileStore.h
+  src/core/io/YunhuaTileStore.cpp
   src/core/logging/Logger.h
   src/core/logging/Logger.cpp
   src/core/threading/ParallelFor.h
@@ -78,6 +82,8 @@ add_library(xuandu_imaging STATIC
   src/core/imaging/ImageSurface.cpp
   src/core/imaging/ImageLoader.h
   src/core/imaging/ImageLoader.cpp
+  src/core/imaging/ImageExporter.h
+  src/core/imaging/ImageExporter.cpp
   src/core/imaging/PatchMatchInpainter.h
   src/core/imaging/PatchMatchInpainter.cpp
   src/core/imaging/PoissonBlender.h
@@ -109,6 +115,10 @@ add_library(xuandu_document STATIC
   src/pages/painting-restoration/LayerCompositor.cpp
   src/pages/painting-restoration/PaintingDocumentModel.h
   src/pages/painting-restoration/PaintingDocumentModel.cpp
+  src/pages/painting-restoration/BackgroundSaveManager.h
+  src/pages/painting-restoration/BackgroundSaveManager.cpp
+  src/pages/painting-restoration/YunhuaProjectSerializer.h
+  src/pages/painting-restoration/YunhuaProjectSerializer.cpp
 )
 
 target_link_libraries(xuandu_document PUBLIC

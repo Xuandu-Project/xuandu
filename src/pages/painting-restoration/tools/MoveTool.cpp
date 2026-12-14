@@ -4,6 +4,7 @@
 #include <QMouseEvent>
 #include <QWidget>
 
+#include <algorithm>
 #include <cmath>
 
 #include "components/TaskProgressRunner.h"
@@ -40,23 +41,29 @@ void MoveTool::setContentBounds(const QRect& bounds) {
 }
 
 bool MoveTool::isLiveWholeLayerDrag() const {
-  return dragging_ && !duplicateDrag_ && floatingImage_.isNull() &&
-         host_.committedFloatingImage().isNull();
+  return dragging_ && liveShiftBase_;
 }
 
 void MoveTool::cancel() {
-  const bool hadActivity = dragging_ || !floatingImage_.isNull() || usedGpuCutPatch_;
+  const bool hadActivity = dragging_ || !floatingImage_.isNull() || !aboveImage_.isNull() ||
+                           usedGpuCutPatch_ || host_.hasMovePreviewBaseSurface();
   const bool needRestoreGpu = usedGpuCutPatch_;
   dragging_ = false;
   duplicateDrag_ = false;
+  liveShiftBase_ = false;
   usedGpuCutPatch_ = false;
   dragOffsetImg_ = {};
   host_.setSelectionDragOffsetImg({});
   floatingRectImg_ = QRect();
   floatingImage_ = {};
+  floatingOpacity_ = 1.0;
+  aboveRectImg_ = QRect();
+  aboveImage_ = {};
   cutBaseRectImg_ = QRect();
   cutBasePatch_ = {};
-  if (host_.gpuSurface()) {
+  if (host_.hasMovePreviewBaseSurface()) {
+    host_.clearMovePreviewBaseSurface(true);
+  } else if (host_.gpuSurface()) {
     host_.gpuSurface()->setActiveLayerOffset(QPointF(host_.layerOffset()));
     const auto surf = host_.surface();
     if (needRestoreGpu && surf && surf->isValid()) {
@@ -79,12 +86,16 @@ void MoveTool::fillOverlayState(
   state.showTransformControls = options_.showTransformControls;
   state.moveContentBoundsImg = contentBoundsImg_;
   state.moveDragOffsetImg = dragOffsetImg_;
+  state.moveFloatingOpacity = floatingOpacity_;
+  state.moveAboveRectImg = aboveRectImg_;
+  state.moveAboveImage = aboveImage_;
   if (!floatingImage_.isNull() && !floatingRectImg_.isEmpty()) {
     state.moveFloatingRectImg = floatingRectImg_;
     state.moveFloatingImage = floatingImage_;
   } else if (!host_.committedFloatingImage().isNull() && !host_.committedFloatingRectImg().isEmpty()) {
     state.moveFloatingRectImg = host_.committedFloatingRectImg();
     state.moveFloatingImage = host_.committedFloatingImage();
+    state.moveFloatingOpacity = 1.0;
     state.moveDragOffsetImg = dragging_ ? dragOffsetImg_ : QPointF{};
   }
 }
@@ -101,28 +112,67 @@ bool MoveTool::onMousePress(QMouseEvent* event, const ArtboardRect& artboard) {
     return false;
   }
   host_.canvasWidget()->setFocus(Qt::MouseFocusReason);
+
+  const MoveDragVisualLayers layers = host_.prepareMoveDragLayers();
+  if (layers.activeLayerLocked) {
+    event->accept();
+    return true;
+  }
+
   pressImg_ = host_.viewportToImage(event->position(), artboard);
   dragOffsetImg_ = {};
   duplicateDrag_ = host_.altHeld();
+  liveShiftBase_ = false;
   usedGpuCutPatch_ = false;
   floatingRectImg_ = QRect();
   floatingImage_ = {};
+  floatingOpacity_ = std::clamp(layers.activeLayerOpacity, 0.0, 1.0);
+  aboveRectImg_ = QRect();
+  aboveImage_ = {};
   cutBaseRectImg_ = QRect();
   cutBasePatch_ = {};
   dragging_ = true;
 
-  const auto surf = host_.surface();
+  const auto activeSurf = layers.activeSurface;
+  const QPoint activeOff = layers.activeOffset;
   const auto sel = host_.selectionMask();
-  const bool hasImg = (surf != nullptr && surf->isValid());
+  const bool hasTargetImg = (activeSurf != nullptr && activeSurf->isValid());
   const bool hasSel = (sel != nullptr && !sel->isEmpty());
-  const QPoint layerOff = host_.layerOffset();
+  const bool multiLayer = layers.hasOtherVisibleLayers;
 
-  if (hasSel && !host_.committedFloatingImage().isNull() &&
-      !host_.committedFloatingRectImg().isEmpty()) {
-    floatingRectImg_ = host_.committedFloatingRectImg();
-    floatingImage_ = host_.committedFloatingImage();
-  } else if (hasSel && hasImg) {
-    const QRect layerRect(layerOff.x(), layerOff.y(), surf->displayWidth(), surf->displayHeight());
+  const bool hasCommittedFloat =
+      !layers.committedFloatingImage.isNull() && !layers.committedFloatingRectImg.isEmpty();
+  const bool hasHostCommittedFloat =
+      !host_.committedFloatingImage().isNull() && !host_.committedFloatingRectImg().isEmpty();
+
+  auto mountAboveOverlay = [&]() {
+    if (!layers.aboveImage.isNull() && !layers.aboveRectImg.isEmpty()) {
+      aboveRectImg_ = layers.aboveRectImg;
+      aboveImage_ = host_.applyDisplayColorLuts(layers.aboveImage);
+    }
+  };
+
+  if (hasSel && (hasCommittedFloat || hasHostCommittedFloat)) {
+    const QImage& flImg =
+        hasCommittedFloat ? layers.committedFloatingImage : host_.committedFloatingImage();
+    const QRect& flRect =
+        hasCommittedFloat ? layers.committedFloatingRectImg : host_.committedFloatingRectImg();
+    if (layers.activeLayerVisible) {
+      floatingRectImg_ = flRect;
+      floatingImage_ = host_.applyDisplayColorLuts(flImg);
+    }
+    if (multiLayer && layers.buildStationaryBaseWithActive) {
+      const bool needBaseSwap = !duplicateDrag_ || !layers.aboveImage.isNull();
+      if (needBaseSwap) {
+        QPoint baseOff;
+        auto baseSurf = layers.buildStationaryBaseWithActive({}, {}, duplicateDrag_, baseOff);
+        host_.setMovePreviewBaseSurface(std::move(baseSurf), baseOff);
+      }
+      mountAboveOverlay();
+    }
+  } else if (hasSel && hasTargetImg) {
+    const QRect layerRect(
+        activeOff.x(), activeOff.y(), activeSurf->displayWidth(), activeSurf->displayHeight());
     const QRect selRect = sel->bounds().intersected(layerRect);
     if (!selRect.isEmpty() && static_cast<std::int64_t>(selRect.width()) * selRect.height() <=
                                   memoryBudget().maxInMemoryCanvasPixels) {
@@ -132,7 +182,7 @@ bool MoveTool::onMousePress(QMouseEvent* event, const ArtboardRect& artboard) {
         if (report) {
           report(QStringLiteral("正在读取选区图像区域..."), 0.25);
         }
-        const QImage srcRegion = surf->readRegion(selRect.translated(-layerOff));
+        const QImage srcRegion = activeSurf->readRegion(selRect.translated(-activeOff));
         if (report) {
           report(QStringLiteral("正在提取选区像素..."), 0.60);
         }
@@ -176,7 +226,7 @@ bool MoveTool::onMousePress(QMouseEvent* event, const ArtboardRect& artboard) {
 
       QImage floating;
       QImage cutPatch;
-      if (surf->isTiled() ||
+      if (activeSurf->isTiled() ||
           static_cast<std::int64_t>(selRect.width()) * selRect.height() > 512LL * 512) {
         TaskProgressConfig cfg;
         cfg.title = QStringLiteral("移动工具");
@@ -191,21 +241,69 @@ bool MoveTool::onMousePress(QMouseEvent* event, const ArtboardRect& artboard) {
         liftPixels({}, floating, cutPatch);
       }
 
-      floatingRectImg_ = selRect;
-      floatingImage_ = std::move(floating);
-      if (!duplicateDrag_) {
-        if (host_.gpuSurface() && !surf->isTiled()) {
-          host_.gpuSurface()->uploadDirtyRect(selRect.translated(-layerOff), cutPatch);
+      if (layers.activeLayerVisible) {
+        floatingRectImg_ = selRect;
+        floatingImage_ = host_.applyDisplayColorLuts(floating);
+      }
+
+      if (multiLayer && layers.buildStationaryBaseWithActive) {
+        if (!duplicateDrag_) {
+          QPoint baseOff;
+          auto baseSurf = layers.buildStationaryBaseWithActive(
+              selRect.translated(-activeOff), cutPatch, false, baseOff);
+          host_.setMovePreviewBaseSurface(std::move(baseSurf), baseOff);
+        } else if (!layers.aboveImage.isNull()) {
+          QPoint baseOff;
+          auto baseSurf = layers.buildStationaryBaseWithActive({}, {}, true, baseOff);
+          host_.setMovePreviewBaseSurface(std::move(baseSurf), baseOff);
+        }
+        mountAboveOverlay();
+      } else if (!duplicateDrag_ && layers.activeLayerVisible) {
+        if (host_.gpuSurface() && !activeSurf->isTiled()) {
+          host_.gpuSurface()->uploadDirtyRect(selRect.translated(-activeOff), cutPatch);
           usedGpuCutPatch_ = true;
         } else {
           cutBaseRectImg_ = selRect;
-          cutBasePatch_ = std::move(cutPatch);
+          cutBasePatch_ = host_.applyDisplayColorLuts(cutPatch);
         }
       }
     }
-  } else if (!hasSel && hasImg && duplicateDrag_) {
-    floatingRectImg_ = QRect(layerOff.x(), layerOff.y(), surf->displayWidth(), surf->displayHeight());
-    floatingImage_ = surf->isTiled() ? surf->overviewImage() : surf->fullImage();
+  } else if (!hasSel && hasTargetImg && layers.activeLayerVisible) {
+    if (duplicateDrag_) {
+      floatingRectImg_ = QRect(
+          activeOff.x(), activeOff.y(), activeSurf->displayWidth(), activeSurf->displayHeight());
+      const QImage rawLayer =
+          activeSurf->isTiled() ? activeSurf->overviewImage() : activeSurf->fullImage();
+      floatingImage_ = host_.applyDisplayColorLuts(rawLayer);
+      if (multiLayer && !layers.aboveImage.isNull() && layers.buildStationaryBaseWithActive) {
+        QPoint baseOff;
+        auto baseSurf = layers.buildStationaryBaseWithActive({}, {}, true, baseOff);
+        host_.setMovePreviewBaseSurface(std::move(baseSurf), baseOff);
+        mountAboveOverlay();
+      }
+    } else if (!multiLayer) {
+      // Single visible layer fast path: zero-copy GPU/CPU base offset shift
+      liveShiftBase_ = true;
+    } else if (!layers.belowSurface) {
+      // Multi-layer document where active layer is the bottommost visible layer:
+      // mount ONLY the active layer on the shifting base (supports giant tiled BigTIFFs!),
+      // and keep all upper layers stationary in the above overlay.
+      host_.setMovePreviewBaseSurface(activeSurf, activeOff);
+      mountAboveOverlay();
+      liveShiftBase_ = true;
+    } else {
+      // Multi-layer document with stationary layers below the active layer:
+      // keep layers below stationary on the base surface, float ONLY the active layer smoothly,
+      // and keep any layers above stationary on top.
+      host_.setMovePreviewBaseSurface(layers.belowSurface, layers.belowOffset);
+      floatingRectImg_ = QRect(
+          activeOff.x(), activeOff.y(), activeSurf->displayWidth(), activeSurf->displayHeight());
+      const QImage rawLayer =
+          activeSurf->isTiled() ? activeSurf->overviewImage() : activeSurf->fullImage();
+      floatingImage_ = host_.applyDisplayColorLuts(rawLayer);
+      mountAboveOverlay();
+      liveShiftBase_ = false;
+    }
   }
 
   host_.updateCursorShape();
@@ -227,8 +325,9 @@ bool MoveTool::onMouseMove(QMouseEvent* event, const ArtboardRect& artboard) {
     const auto sel = host_.selectionMask();
     if (sel && !sel->isEmpty()) {
       host_.setSelectionDragOffsetImg(dragOffsetImg_);
-    } else if (!duplicateDrag_ && host_.gpuSurface()) {
-      host_.gpuSurface()->setActiveLayerOffset(QPointF(host_.layerOffset()) + dragOffsetImg_);
+    } else if (liveShiftBase_ && host_.gpuSurface()) {
+      host_.gpuSurface()->setActiveLayerOffset(
+          QPointF(host_.activeRenderLayerOffset()) + dragOffsetImg_);
     }
     host_.syncCursorOverlayOnly();
   }
@@ -244,24 +343,36 @@ bool MoveTool::onMouseRelease(QMouseEvent* event, const ArtboardRect& /*artboard
   const int dy = static_cast<int>(std::lround(dragOffsetImg_.y()));
   const bool duplicate = duplicateDrag_;
   const bool usedGpuCut = usedGpuCutPatch_;
+  const bool hadPreviewBase = host_.hasMovePreviewBaseSurface();
 
   dragging_ = false;
   duplicateDrag_ = false;
+  liveShiftBase_ = false;
   usedGpuCutPatch_ = false;
   dragOffsetImg_ = {};
   host_.setSelectionDragOffsetImg({});
   floatingRectImg_ = QRect();
   floatingImage_ = {};
+  floatingOpacity_ = 1.0;
+  aboveRectImg_ = QRect();
+  aboveImage_ = {};
   cutBaseRectImg_ = QRect();
   cutBasePatch_ = {};
 
-  if (host_.gpuSurface()) {
+  if (!hadPreviewBase && host_.gpuSurface()) {
     host_.gpuSurface()->setActiveLayerOffset(QPointF(host_.layerOffset()));
   }
   host_.updateCursorShape();
 
   if (dx != 0 || dy != 0) {
     host_.emitMoveContentCommitted(dx, dy, duplicate);
+    // If the document updated the canvas surface, PaintingCanvas::setSurface already cleared
+    // the temporary preview base; otherwise restore the original surface cleanly.
+    if (host_.hasMovePreviewBaseSurface()) {
+      host_.clearMovePreviewBaseSurface(true);
+    }
+  } else if (hadPreviewBase) {
+    host_.clearMovePreviewBaseSurface(true);
   } else if (usedGpuCut && host_.gpuSurface()) {
     const auto surf = host_.surface();
     if (surf && surf->isValid()) {

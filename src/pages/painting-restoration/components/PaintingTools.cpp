@@ -88,7 +88,39 @@ void PaintingTools::buildUi() {
   connect(backButton_, &QPushButton::clicked, this, &PaintingTools::backRequested);
   rootLayout->addWidget(backButton_);
 
-  openButton_ = new QPushButton(QStringLiteral("打开文件"), this);
+  auto* projectBtnRow = new QHBoxLayout();
+  projectBtnRow->setContentsMargins(0, 0, 0, 0);
+  projectBtnRow->setSpacing(5);
+
+  QFont projectBtnFont(QString::fromLatin1(theme::kFontUi));
+  projectBtnFont.setPixelSize(12);
+  projectBtnFont.setWeight(QFont::DemiBold);
+
+  saveProjectButton_ = new QPushButton(QStringLiteral("保存项目"), this);
+  saveProjectButton_->setObjectName(QStringLiteral("paintingSaveProjectButton"));
+  saveProjectButton_->setToolTip(QStringLiteral("保存项目 (.yunhua) (Ctrl+S)"));
+  saveProjectButton_->setFont(projectBtnFont);
+  saveProjectButton_->setCursor(Qt::PointingHandCursor);
+  saveProjectButton_->setFocusPolicy(Qt::TabFocus);
+  saveProjectButton_->setMinimumWidth(0);
+  saveProjectButton_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+  connect(saveProjectButton_, &QPushButton::clicked, this, &PaintingTools::saveProjectRequested);
+
+  saveAsProjectButton_ = new QPushButton(QStringLiteral("另存为"), this);
+  saveAsProjectButton_->setObjectName(QStringLiteral("paintingSaveAsProjectButton"));
+  saveAsProjectButton_->setToolTip(QStringLiteral("项目另存为 (.yunhua) (Ctrl+Shift+S)"));
+  saveAsProjectButton_->setFont(projectBtnFont);
+  saveAsProjectButton_->setCursor(Qt::PointingHandCursor);
+  saveAsProjectButton_->setFocusPolicy(Qt::TabFocus);
+  saveAsProjectButton_->setMinimumWidth(0);
+  saveAsProjectButton_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+  connect(saveAsProjectButton_, &QPushButton::clicked, this, &PaintingTools::saveProjectAsRequested);
+
+  projectBtnRow->addWidget(saveProjectButton_, 1);
+  projectBtnRow->addWidget(saveAsProjectButton_, 1);
+  rootLayout->addLayout(projectBtnRow);
+
+  openButton_ = new QPushButton(QStringLiteral("打开图片"), this);
   openButton_->setObjectName(QStringLiteral("paintingOpenButton"));
   openButton_->setToolTip(QStringLiteral("打开图像文件 (Ctrl+O)"));
   QFont openFont = baseFont;
@@ -238,6 +270,8 @@ void PaintingTools::applyStyleSheet() {
       "  font-family: Consolas, 'Segoe UI', monospace;"
       "}"
       "QPushButton#paintingBackButton,"
+      "QPushButton#paintingSaveProjectButton,"
+      "QPushButton#paintingSaveAsProjectButton,"
       "QPushButton#paintingOpenButton,"
       "QPushButton#paintingToolButton {"
       "  padding: 6px 8px;"
@@ -247,17 +281,27 @@ void PaintingTools::applyStyleSheet() {
       "  color: #e0e0e0;"
       "  outline: none;"
       "}"
+      "QPushButton#paintingSaveProjectButton,"
+      "QPushButton#paintingSaveAsProjectButton {"
+      "  padding: 5px 4px;"
+      "}"
       "QPushButton#paintingBackButton:hover,"
+      "QPushButton#paintingSaveProjectButton:hover,"
+      "QPushButton#paintingSaveAsProjectButton:hover,"
       "QPushButton#paintingOpenButton:hover,"
       "QPushButton#paintingToolButton:hover {"
       "  background-color: #505050;"
       "}"
       "QPushButton#paintingBackButton:pressed,"
+      "QPushButton#paintingSaveProjectButton:pressed,"
+      "QPushButton#paintingSaveAsProjectButton:pressed,"
       "QPushButton#paintingOpenButton:pressed,"
       "QPushButton#paintingToolButton:pressed {"
       "  background-color: #363636;"
       "}"
       "QPushButton#paintingToolButton:disabled,"
+      "QPushButton#paintingSaveProjectButton:disabled,"
+      "QPushButton#paintingSaveAsProjectButton:disabled,"
       "QPushButton#paintingOpenButton:disabled {"
       "  color: #aaaaaa;"
       "  background-color: #383838;"
@@ -321,7 +365,7 @@ void PaintingTools::setImporting(bool importing) {
     return;
   }
   openButton_->setEnabled(!importing);
-  openButton_->setText(importing ? QStringLiteral("正在打开…") : QStringLiteral("打开文件"));
+  openButton_->setText(importing ? QStringLiteral("正在打开…") : QStringLiteral("打开图片"));
   openButton_->setCursor(importing ? Qt::ArrowCursor : Qt::PointingHandCursor);
 }
 

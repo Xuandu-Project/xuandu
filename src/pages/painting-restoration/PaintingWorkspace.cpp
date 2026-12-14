@@ -1,9 +1,11 @@
 #include "pages/painting-restoration/PaintingWorkspace.h"
 
+#include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QKeySequence>
@@ -16,6 +18,7 @@
 #include <QShortcut>
 #include <QSplitter>
 #include <QSplitterHandle>
+#include <QStandardPaths>
 #include <QThreadPool>
 #include <QVBoxLayout>
 
@@ -30,7 +33,9 @@
 #include "core/ai/QwenImageEditClient.h"
 #include "core/config/AiSettings.h"
 #include "core/imaging/CloneStampEngine.h"
+#include "pages/painting-restoration/BackgroundSaveManager.h"
 #include "pages/painting-restoration/PaintingLayoutMetrics.h"
+#include "pages/painting-restoration/YunhuaProjectSerializer.h"
 #include "pages/painting-restoration/components/ColorCalibrationInfoDialog.h"
 #include "pages/painting-restoration/components/ColorRangeDialog.h"
 #include "pages/painting-restoration/components/LayerTrackPanel.h"
@@ -135,6 +140,7 @@ PaintingWorkspace::PaintingWorkspace(QWidget* parent) : QWidget(parent) {
   setAttribute(Qt::WA_StyledBackground, true);
 
   buildUi();
+  setupBackgroundSaveManager();
   setupShortcuts();
   applyStyleSheet();
   syncMoveOptionsToUi();
@@ -148,6 +154,78 @@ PaintingWorkspace::PaintingWorkspace(QWidget* parent) : QWidget(parent) {
 
 PaintingWorkspace::~PaintingWorkspace() {
   cancelAiRestoration();
+  if (backgroundSaver_) {
+    backgroundSaver_->waitForIdle();
+  }
+}
+
+void PaintingWorkspace::setupBackgroundSaveManager() {
+  backgroundSaver_ = new BackgroundSaveManager(this);
+
+  connect(
+      backgroundSaver_,
+      &BackgroundSaveManager::saveStarted,
+      this,
+      [this](const QString& /*filePath*/, std::uint64_t /*revision*/) {
+        savingInBackground_ = true;
+        backgroundSaveProgress_ = 0.0;
+        backgroundSaveStage_ = QStringLiteral("正在后台保存…");
+        emit backgroundSaveStateChanged(true, 0.0, backgroundSaveStage_);
+      });
+
+  connect(
+      backgroundSaver_,
+      &BackgroundSaveManager::saveProgress,
+      this,
+      [this](const QString& /*filePath*/, const QString& stage, double fraction) {
+        savingInBackground_ = true;
+        backgroundSaveProgress_ = fraction;
+        backgroundSaveStage_ = stage;
+        emit backgroundSaveStateChanged(true, fraction, stage);
+      });
+
+  connect(
+      backgroundSaver_,
+      &BackgroundSaveManager::saveSucceeded,
+      this,
+      [this](
+          const QString& filePath,
+          std::uint64_t revision,
+          bool /*incrementalAppend*/,
+          std::uint64_t /*generation*/) {
+        currentProjectPath_ = QFileInfo(filePath).absoluteFilePath();
+        lastOpenDirectory_ = QFileInfo(currentProjectPath_).absolutePath();
+        savedRevision_ = std::max(savedRevision_, revision);
+        projectDirty_ = (documentRevision_ != savedRevision_);
+        savingInBackground_ = backgroundSaver_->isSaving();
+        if (!savingInBackground_) {
+          backgroundSaveProgress_ = 1.0;
+          backgroundSaveStage_.clear();
+        }
+        emit projectStateChanged(currentProjectPath_, projectDirty_);
+        emit backgroundSaveStateChanged(
+            savingInBackground_, backgroundSaveProgress_, backgroundSaveStage_);
+      });
+
+  connect(
+      backgroundSaver_,
+      &BackgroundSaveManager::saveFailed,
+      this,
+      [this](const QString& /*filePath*/, std::uint64_t /*revision*/, const QString& errorMessage) {
+        savingInBackground_ = backgroundSaver_->isSaving();
+        if (!savingInBackground_) {
+          backgroundSaveProgress_ = 0.0;
+          backgroundSaveStage_.clear();
+        }
+        emit backgroundSaveStateChanged(
+            savingInBackground_, backgroundSaveProgress_, backgroundSaveStage_);
+        if (isVisible()) {
+          QMessageBox::warning(
+              this,
+              QStringLiteral("保存项目失败"),
+              errorMessage.isEmpty() ? QStringLiteral("无法保存该项目文件。") : errorMessage);
+        }
+      });
 }
 
 void PaintingWorkspace::buildUi() {
@@ -188,6 +266,8 @@ void PaintingWorkspace::buildUi() {
 
   // Wire navigation, file import, Photoshop layer/group operations, and tool toggling
   connect(tools_, &PaintingTools::backRequested, this, &PaintingWorkspace::backRequested);
+  connect(tools_, &PaintingTools::saveProjectRequested, this, &PaintingWorkspace::saveProject);
+  connect(tools_, &PaintingTools::saveProjectAsRequested, this, &PaintingWorkspace::saveProjectAs);
   connect(tools_, &PaintingTools::openFileRequested, this, &PaintingWorkspace::openFilesDialog);
   connect(tools_, &PaintingTools::createLayerRequested, this, &PaintingWorkspace::createNewLayer);
   connect(
@@ -353,6 +433,7 @@ void PaintingWorkspace::buildUi() {
       &PaintingCanvas::moveContentCommitted,
       this,
       &PaintingWorkspace::moveActiveContent);
+  canvas_->setMoveDragLayersProvider([this]() { return document_.buildMoveDragVisualLayers(); });
   connect(
       canvas_,
       &PaintingCanvas::colorRangeSampled,
@@ -560,8 +641,11 @@ void PaintingWorkspace::buildUi() {
         refreshColorCalibrationLutAndSamplers();
       });
   connect(inspector_, &PaintingInspector::eyedropperClearPinsRequested, this, [this]() {
-    document_.clearColorSamplers();
-    refreshColorCalibrationLutAndSamplers();
+    if (!document_.colorSamplers().empty()) {
+      document_.clearColorSamplers();
+      refreshColorCalibrationLutAndSamplers();
+      markDocumentModified();
+    }
   });
 
   // Wire Canvas Eyedropper & Color Sampler pin interactions
@@ -663,6 +747,117 @@ void PaintingWorkspace::buildUi() {
       &LayerTrackPanel::duplicateLayersRequested,
       this,
       &PaintingWorkspace::duplicateSelection);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::layerVisibilityToggled,
+      this,
+      &PaintingWorkspace::setLayerVisible);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::layerSoloRequested,
+      this,
+      &PaintingWorkspace::soloLayerVisibility);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::layerLockToggled,
+      this,
+      &PaintingWorkspace::setLayerLocked);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::layerOpacityChanged,
+      this,
+      &PaintingWorkspace::setLayerOpacity);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::layerBlendModeChanged,
+      this,
+      &PaintingWorkspace::setLayerBlendMode);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::layerRenameRequested,
+      this,
+      &PaintingWorkspace::promptRenameLayer);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::layersArrangeRequested,
+      this,
+      &PaintingWorkspace::arrangeSelectedLayers);
+  connect(trackPanel_, &LayerTrackPanel::groupSelectedLayersRequested, this, [this]() {
+    createNewGroup(true);
+  });
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::mergeDownOrSelectedRequested,
+      this,
+      &PaintingWorkspace::mergeDownOrSelected);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::mergeVisibleRequested,
+      this,
+      &PaintingWorkspace::mergeVisibleLayers);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::stampVisibleRequested,
+      this,
+      &PaintingWorkspace::stampVisibleLayers);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::flattenImageRequested,
+      this,
+      &PaintingWorkspace::flattenImage);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::groupVisibilityToggled,
+      this,
+      &PaintingWorkspace::setGroupVisible);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::groupLockToggled,
+      this,
+      &PaintingWorkspace::setGroupLocked);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::groupOpacityChanged,
+      this,
+      &PaintingWorkspace::setGroupOpacity);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::groupBlendModeChanged,
+      this,
+      &PaintingWorkspace::setGroupBlendMode);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::groupRenameRequested,
+      this,
+      &PaintingWorkspace::promptRenameGroup);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::groupMoveRequested,
+      this,
+      &PaintingWorkspace::moveGroup);
+  connect(trackPanel_, &LayerTrackPanel::groupCreateLayerRequested, this, [this](const QString& gid) {
+    document_.selectGroup(gid);
+    createNewLayer();
+  });
+  connect(trackPanel_, &LayerTrackPanel::groupDuplicateRequested, this, [this](const QString& gid) {
+    document_.selectGroup(gid);
+    duplicateSelection();
+  });
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::groupUngroupRequested,
+      this,
+      &PaintingWorkspace::ungroupLayers);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::groupMergeRequested,
+      this,
+      &PaintingWorkspace::mergeGroup);
+  connect(
+      trackPanel_,
+      &LayerTrackPanel::groupDeleteRequested,
+      this,
+      &PaintingWorkspace::deleteGroup);
 
   rootLayout->addWidget(verticalSplitter_, 1);
 }
@@ -671,6 +866,19 @@ void PaintingWorkspace::setupShortcuts() {
   auto* openShortcut = new QShortcut(QKeySequence::Open, this);
   openShortcut->setContext(Qt::WidgetWithChildrenShortcut);
   connect(openShortcut, &QShortcut::activated, this, &PaintingWorkspace::openFilesDialog);
+
+  auto* saveShortcut = new QShortcut(QKeySequence::Save, this);
+  saveShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(saveShortcut, &QShortcut::activated, this, &PaintingWorkspace::saveProject);
+
+  auto* saveAsShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S), this);
+  saveAsShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(saveAsShortcut, &QShortcut::activated, this, &PaintingWorkspace::saveProjectAs);
+
+  auto* exportImgShortcut =
+      new QShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::SHIFT | Qt::Key_S), this);
+  exportImgShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(exportImgShortcut, &QShortcut::activated, this, &PaintingWorkspace::exportImageDialog);
 
   // Photoshop standard layer & group shortcuts
   auto* newLayerShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N), this);
@@ -722,6 +930,49 @@ void PaintingWorkspace::setupShortcuts() {
   groupLayersShortcut->setContext(Qt::WidgetWithChildrenShortcut);
   connect(groupLayersShortcut, &QShortcut::activated, this, [this]() {
     createNewGroup(true);
+  });
+
+  auto* ungroupShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_G), this);
+  ungroupShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(ungroupShortcut, &QShortcut::activated, this, &PaintingWorkspace::ungroupActive);
+
+  auto* mergeDownShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_E), this);
+  mergeDownShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(mergeDownShortcut, &QShortcut::activated, this, &PaintingWorkspace::mergeDownOrSelected);
+
+  auto* mergeVisibleShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_E), this);
+  mergeVisibleShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(mergeVisibleShortcut, &QShortcut::activated, this, &PaintingWorkspace::mergeVisibleLayers);
+
+  auto* stampVisibleShortcut =
+      new QShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::SHIFT | Qt::Key_E), this);
+  stampVisibleShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(stampVisibleShortcut, &QShortcut::activated, this, &PaintingWorkspace::stampVisibleLayers);
+
+  auto* stepForwardShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_BracketRight), this);
+  stepForwardShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(stepForwardShortcut, &QShortcut::activated, this, [this]() {
+    arrangeSelectedLayers(LayerArrangeAction::StepForward);
+  });
+
+  auto* stepBackwardShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_BracketLeft), this);
+  stepBackwardShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(stepBackwardShortcut, &QShortcut::activated, this, [this]() {
+    arrangeSelectedLayers(LayerArrangeAction::StepBackward);
+  });
+
+  auto* bringFrontShortcut =
+      new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_BracketRight), this);
+  bringFrontShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(bringFrontShortcut, &QShortcut::activated, this, [this]() {
+    arrangeSelectedLayers(LayerArrangeAction::BringToFront);
+  });
+
+  auto* sendBackShortcut =
+      new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_BracketLeft), this);
+  sendBackShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+  connect(sendBackShortcut, &QShortcut::activated, this, [this]() {
+    arrangeSelectedLayers(LayerArrangeAction::SendToBack);
   });
 
   // Photoshop tool & Clone Stamp brush shortcuts
@@ -1561,8 +1812,14 @@ void PaintingWorkspace::importFiles(const QStringList& filePaths) {
   if (isBusy() || filePaths.isEmpty()) {
     return;
   }
+  if (filePaths.size() == 1 &&
+      filePaths.front().endsWith(QString::fromLatin1(kYunhuaFileExtension), Qt::CaseInsensitive)) {
+    openProjectFile(filePaths.front(), true);
+    return;
+  }
 
   importing_ = true;
+  suppressDirtyOnNextHistoryEmit_ = true;
   emitHistoryState();
   if (tools_) {
     tools_->setImporting(true);
@@ -1842,6 +2099,7 @@ void PaintingWorkspace::syncUiFromDocument(bool rebuildTracks) {
   syncColorCalibrationUi();
   refreshColorCalibrationLutAndSamplers();
   refreshCloneSources();
+  emit layerActionsStateChanged();
 }
 
 void PaintingWorkspace::syncCanvasFromActiveLayer() {
@@ -1851,6 +2109,7 @@ void PaintingWorkspace::syncCanvasFromActiveLayer() {
   const PaintingLayerRecord* layer = document_.activeLayer();
   if (!layer) {
     lastCanvasLayerId_.clear();
+    lastCanvasDisplaySize_ = {};
     canvas_->clearCanvas();
     return;
   }
@@ -1860,29 +2119,52 @@ void PaintingWorkspace::syncCanvasFromActiveLayer() {
     colorRangeDialog_->hide();
     closeColorRangeSession();
   }
-  lastCanvasLayerId_ = layer->id;
 
   const QSize dispSize = document_.layerCanvasDisplaySize(layer->id);
-  if (layer->kind == PaintingLayerKind::Image && layer->surface && layer->surface->isValid()) {
-    canvas_->setSurface(layer->surface, sameLayer);
-    canvas_->setLayerGeometry(
-        dispSize.width(), dispSize.height(), QPoint(layer->offsetX, layer->offsetY));
+  const bool preserveCamera =
+      sameLayer || (!lastCanvasLayerId_.isEmpty() && !dispSize.isEmpty() &&
+                    lastCanvasDisplaySize_ == dispSize);
+  lastCanvasLayerId_ = layer->id;
+  lastCanvasDisplaySize_ = dispSize;
+
+  QPoint surfaceOffset;
+  auto displaySurface = document_.buildCompositeDisplaySurface(surfaceOffset);
+  if (displaySurface && displaySurface->isValid()) {
+    canvas_->setSurface(displaySurface, preserveCamera);
+    canvas_->setLayerGeometry(dispSize.width(), dispSize.height(), surfaceOffset);
   } else {
     canvas_->setBlankCanvas(
         dispSize.width() > 0 ? dispSize.width() : layer->width,
         dispSize.height() > 0 ? dispSize.height() : layer->height,
-        sameLayer);
+        preserveCamera);
   }
 
+  // Always point brush tools (Clone Stamp / Spot Healing) at the TRUE active layer pixels
+  canvas_->setTargetLayerSurface(layer->surface, QPoint(layer->offsetX, layer->offsetY));
+
   const auto& floating = document_.floatingSelection();
-  if (floating.isActive() && floating.layerId == layer->id) {
+  const bool singleLayerDirect = (displaySurface != nullptr && displaySurface == layer->surface);
+  if (singleLayerDirect && floating.isActive() && floating.layerId == layer->id) {
     canvas_->setCommittedFloatingSelection(floating.pixels, floating.currentRect());
   } else {
     canvas_->setCommittedFloatingSelection({}, {});
   }
 }
 
+void PaintingWorkspace::markDocumentModified() {
+  ++documentRevision_;
+  if (!projectDirty_) {
+    projectDirty_ = true;
+    emit projectStateChanged(currentProjectPath_, projectDirty_);
+  }
+}
+
 void PaintingWorkspace::emitHistoryState() {
+  if (suppressDirtyOnNextHistoryEmit_) {
+    suppressDirtyOnNextHistoryEmit_ = false;
+  } else if (!importing_ && !aiRunning_) {
+    markDocumentModified();
+  }
   emit historyStateChanged(canUndo(), canRedo());
 }
 
@@ -2198,6 +2480,7 @@ void PaintingWorkspace::handleEyedropperClicked(const QPointF& imagePoint, bool 
     const int newIdx = document_.addColorSampler(imagePoint);
     if (newIdx > 0) {
       refreshColorCalibrationLutAndSamplers();
+      markDocumentModified();
       if (!colorCalibrationInfoDialog_ || !colorCalibrationInfoDialog_->isVisible()) {
         openColorCalibrationInfoPanel();
       }
@@ -2226,13 +2509,581 @@ void PaintingWorkspace::handleEyedropperClicked(const QPointF& imagePoint, bool 
 void PaintingWorkspace::handleColorSamplerPinMoved(int pinIndex, const QPointF& imagePoint) {
   if (document_.moveColorSampler(pinIndex, imagePoint)) {
     refreshColorCalibrationLutAndSamplers();
+    markDocumentModified();
   }
 }
 
 void PaintingWorkspace::handleColorSamplerPinRemoved(int pinIndex) {
   if (document_.removeColorSampler(pinIndex)) {
     refreshColorCalibrationLutAndSamplers();
+    markDocumentModified();
   }
+}
+
+void PaintingWorkspace::setLayerVisible(const QString& layerId, bool visible) {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.setLayerVisible(layerId, visible)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::soloLayerVisibility(const QString& layerId) {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.soloLayerVisibility(layerId)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::setLayerLocked(const QString& layerId, bool locked) {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.setLayerLocked(layerId, locked)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::setLayerOpacity(const QString& layerId, int opacity) {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.setLayerOpacity(layerId, opacity)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::setLayerBlendMode(const QString& layerId, LayerBlendMode mode) {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.setLayerBlendMode(layerId, mode)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::promptRenameLayer(const QString& layerId) {
+  if (isBusy()) {
+    return;
+  }
+  const PaintingLayerRecord* layer = document_.findLayerById(layerId);
+  if (!layer) {
+    return;
+  }
+  bool ok = false;
+  const QString nextName = QInputDialog::getText(
+      this,
+      QStringLiteral("重命名图层"),
+      QStringLiteral("图层名称："),
+      QLineEdit::Normal,
+      layer->name,
+      &ok);
+  if (ok && document_.renameLayer(layerId, nextName)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::arrangeSelectedLayers(LayerArrangeAction action) {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.arrangeSelectedLayers(action)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::setGroupVisible(const QString& groupId, bool visible) {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.setGroupVisible(groupId, visible)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::setGroupLocked(const QString& groupId, bool locked) {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.setGroupLocked(groupId, locked)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::setGroupOpacity(const QString& groupId, int opacity) {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.setGroupOpacity(groupId, opacity)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::setGroupBlendMode(const QString& groupId, LayerBlendMode mode) {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.setGroupBlendMode(groupId, mode)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::promptRenameGroup(const QString& groupId) {
+  if (isBusy()) {
+    return;
+  }
+  const PaintingGroupRecord* grp = document_.findGroupById(groupId);
+  if (!grp) {
+    return;
+  }
+  bool ok = false;
+  const QString nextLabel = QInputDialog::getText(
+      this,
+      QStringLiteral("重命名图层组"),
+      QStringLiteral("图层组名称："),
+      QLineEdit::Normal,
+      grp->label,
+      &ok);
+  if (ok && document_.renameGroup(groupId, nextLabel)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::moveGroup(const QString& groupId, int targetIndex) {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.moveGroup(groupId, targetIndex)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::ungroupLayers(const QString& groupId) {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.ungroupLayers(groupId)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::ungroupActive() {
+  if (isBusy()) {
+    return;
+  }
+  QString targetGid = document_.selection().selectedGroupId;
+  if (targetGid.isEmpty()) {
+    if (const auto* active = document_.activeLayer()) {
+      targetGid = active->groupId;
+    }
+  }
+  if (!targetGid.isEmpty()) {
+    ungroupLayers(targetGid);
+  }
+}
+
+void PaintingWorkspace::mergeGroup(const QString& groupId) {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.mergeGroup(groupId)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::deleteGroup(const QString& groupId, bool deleteContents) {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.deleteGroup(groupId, deleteContents)) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::mergeDownOrSelected() {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.mergeDownOrSelected()) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::mergeVisibleLayers() {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.mergeVisibleLayers()) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::stampVisibleLayers() {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.stampVisibleLayers()) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::flattenImage() {
+  if (isBusy()) {
+    return;
+  }
+  if (document_.flattenImage()) {
+    syncUiFromDocument(true);
+    emitHistoryState();
+  }
+}
+
+void PaintingWorkspace::toggleActiveVisibility() {
+  if (!document_.selection().selectedGroupId.isEmpty() &&
+      document_.selection().selectedLayerIds.empty()) {
+    if (const auto* g = document_.findGroupById(document_.selection().selectedGroupId)) {
+      setGroupVisible(g->id, !g->visible);
+    }
+    return;
+  }
+  if (const auto* l = document_.activeLayer()) {
+    setLayerVisible(l->id, !l->visible);
+  }
+}
+
+void PaintingWorkspace::toggleActiveLock() {
+  if (!document_.selection().selectedGroupId.isEmpty() &&
+      document_.selection().selectedLayerIds.empty()) {
+    if (const auto* g = document_.findGroupById(document_.selection().selectedGroupId)) {
+      setGroupLocked(g->id, !g->locked);
+    }
+    return;
+  }
+  if (const auto* l = document_.activeLayer()) {
+    setLayerLocked(l->id, !l->locked);
+  }
+}
+
+void PaintingWorkspace::renameActiveLayerOrGroup() {
+  if (!document_.selection().selectedGroupId.isEmpty() &&
+      document_.selection().selectedLayerIds.empty()) {
+    promptRenameGroup(document_.selection().selectedGroupId);
+    return;
+  }
+  if (const auto* l = document_.activeLayer()) {
+    promptRenameLayer(l->id);
+  }
+}
+
+void PaintingWorkspace::deleteActiveSelection() {
+  if (!document_.selection().selectedLayerIds.empty()) {
+    deleteLayers(document_.selection().selectedLayerIds);
+    return;
+  }
+  if (!document_.selection().selectedGroupId.isEmpty()) {
+    deleteGroup(document_.selection().selectedGroupId, true);
+  }
+}
+
+void PaintingWorkspace::openProjectDialog() {
+  if (isBusy()) {
+    return;
+  }
+  const QString path = QFileDialog::getOpenFileName(
+      this,
+      QStringLiteral("打开云画项目"),
+      lastOpenDirectory_,
+      QStringLiteral("云画项目 (*.yunhua)"));
+  if (path.isEmpty()) {
+    return;
+  }
+  lastOpenDirectory_ = QFileInfo(path).absolutePath();
+  openProjectFile(path, true);
+}
+
+bool PaintingWorkspace::waitForBackgroundSave() {
+  if (!backgroundSaver_) {
+    return true;
+  }
+  const bool ok = backgroundSaver_->waitForIdle();
+  savingInBackground_ = backgroundSaver_->isSaving();
+  if (!savingInBackground_) {
+    backgroundSaveStage_.clear();
+    emit backgroundSaveStateChanged(false, ok ? 1.0 : 0.0, {});
+  }
+  return ok;
+}
+
+bool PaintingWorkspace::openProjectFile(const QString& filePath, bool promptIfDirty) {
+  if (isBusy() || filePath.trimmed().isEmpty()) {
+    return false;
+  }
+  if (promptIfDirty) {
+    if (!maybeSaveUnsavedChanges()) {
+      return false;
+    }
+  } else {
+    waitForBackgroundSave();
+  }
+
+  closeColorRangeSession();
+  if (colorRangeDialog_ && colorRangeDialog_->isVisible()) {
+    colorRangeDialog_->hide();
+  }
+
+  LoadedYunhuaProject loaded;
+  QString loadErr;
+  bool ok = false;
+  const QString fname = QFileInfo(filePath).fileName();
+  runBusyTask(
+      QStringLiteral("打开项目"),
+      fname,
+      QStringLiteral("正在打开 .yunhua 项目…"),
+      0.04,
+      [&](const TaskProgressCallback& report) {
+        ok = loadYunhuaProject(filePath, loaded, report, &loadErr);
+      });
+
+  if (!ok) {
+    if (isVisible()) {
+      QMessageBox::warning(
+          this,
+          QStringLiteral("打开项目失败"),
+          loadErr.isEmpty() ? QStringLiteral("无法打开该项目文件。") : loadErr);
+    }
+    return false;
+  }
+
+  lastOpenDirectory_ = QFileInfo(filePath).absolutePath();
+  lastCanvasLayerId_.clear();
+  lastCanvasDisplaySize_ = {};
+  document_.loadFromProjectSnapshot(std::move(loaded.snapshot), std::move(loaded.colorSamplers));
+  if (backgroundSaver_) {
+    backgroundSaver_->resetSession(std::move(loaded.saveSession));
+  }
+  currentProjectPath_ = QFileInfo(filePath).absoluteFilePath();
+  ++documentRevision_;
+  savedRevision_ = documentRevision_;
+  projectDirty_ = false;
+  syncUiFromDocument(true);
+  suppressDirtyOnNextHistoryEmit_ = true;
+  emitHistoryState();
+  emit projectStateChanged(currentProjectPath_, projectDirty_);
+  return true;
+}
+
+bool PaintingWorkspace::saveProject() {
+  if (isBusy()) {
+    return false;
+  }
+  if (currentProjectPath_.isEmpty()) {
+    return saveProjectAs();
+  }
+  return saveProjectToFile(currentProjectPath_, false);
+}
+
+bool PaintingWorkspace::saveProjectAs() {
+  if (isBusy()) {
+    return false;
+  }
+  QString suggested = currentProjectPath_;
+  if (suggested.isEmpty()) {
+    QString baseName = QStringLiteral("未命名项目");
+    if (const auto* active = document_.activeLayer(); active && !active->name.trimmed().isEmpty()) {
+      baseName = QFileInfo(active->name).completeBaseName();
+      if (baseName.isEmpty()) {
+        baseName = active->name.trimmed();
+      }
+    }
+    QString directory = lastOpenDirectory_;
+    if (directory.isEmpty()) {
+      directory = QStandardPaths::writableLocation(QStandardPaths::DesktopLocation);
+      if (directory.isEmpty() || !QDir(directory).exists()) {
+        directory = QDir::homePath();
+      }
+    }
+    suggested = QDir(directory).filePath(baseName + QString::fromLatin1(kYunhuaFileExtension));
+  }
+
+  QString path = QFileDialog::getSaveFileName(
+      this,
+      QStringLiteral("项目另存为"),
+      suggested,
+      QStringLiteral("云画项目 (*.yunhua)"));
+  if (path.isEmpty()) {
+    return false;
+  }
+  if (!path.endsWith(QString::fromLatin1(kYunhuaFileExtension), Qt::CaseInsensitive)) {
+    path += QString::fromLatin1(kYunhuaFileExtension);
+  }
+  return saveProjectToFile(path, false);
+}
+
+bool PaintingWorkspace::saveProjectToFile(const QString& filePath, bool waitForCompletion) {
+  if (isBusy() || filePath.trimmed().isEmpty() || !backgroundSaver_) {
+    return false;
+  }
+
+  // O(1) immutable COW snapshot on UI thread (< 1 ms); user immediately resumes editing!
+  BackgroundSaveRequest req;
+  req.snapshot = document_.exportSnapshotForSave();
+  req.colorSamplers = document_.colorSamplers();
+  req.filePath = QFileInfo(filePath).absoluteFilePath();
+  req.documentRevision = documentRevision_;
+
+  savingInBackground_ = true;
+  backgroundSaveProgress_ = 0.0;
+  backgroundSaveStage_ = QStringLiteral("正在后台保存…");
+  emit backgroundSaveStateChanged(true, 0.0, backgroundSaveStage_);
+
+  backgroundSaver_->enqueueSave(std::move(req));
+  if (waitForCompletion) {
+    return waitForBackgroundSave();
+  }
+  return true;
+}
+
+void PaintingWorkspace::exportImageDialog() {
+  if (isBusy()) {
+    return;
+  }
+  auto compSurf = document_.buildExportCompositeSurface();
+  if (!compSurf || !compSurf->isValid()) {
+    QMessageBox::information(
+        this, QStringLiteral("导出成品图片"), QStringLiteral("当前画布没有可导出的可见图像。"));
+    return;
+  }
+
+  QString baseName = QStringLiteral("成品导出");
+  if (!currentProjectPath_.isEmpty()) {
+    baseName = QFileInfo(currentProjectPath_).completeBaseName();
+  } else if (const auto* active = document_.activeLayer(); active && !active->name.isEmpty()) {
+    baseName = QFileInfo(active->name).completeBaseName();
+  }
+  const QString initialPath =
+      lastOpenDirectory_.isEmpty() ? (baseName + QStringLiteral(".png"))
+                                   : (lastOpenDirectory_ + QLatin1Char('/') + baseName + QStringLiteral(".png"));
+
+  QString selectedFilter;
+  QString path = QFileDialog::getSaveFileName(
+      this,
+      QStringLiteral("导出成品图片"),
+      initialPath,
+      QStringLiteral("PNG 图像 (*.png);;JPEG 图像 (*.jpg *.jpeg);;TIFF 图像 (*.tif *.tiff)"),
+      &selectedFilter);
+  if (path.isEmpty()) {
+    return;
+  }
+
+  ExportImageFormat fmt = ExportImageFormat::Png;
+  const QString lower = path.toLower();
+  if (lower.endsWith(QStringLiteral(".jpg")) || lower.endsWith(QStringLiteral(".jpeg")) ||
+      selectedFilter.contains(QStringLiteral("JPEG"))) {
+    fmt = ExportImageFormat::Jpeg;
+    if (!lower.endsWith(QStringLiteral(".jpg")) && !lower.endsWith(QStringLiteral(".jpeg"))) {
+      path += QStringLiteral(".jpg");
+    }
+  } else if (
+      lower.endsWith(QStringLiteral(".tif")) || lower.endsWith(QStringLiteral(".tiff")) ||
+      selectedFilter.contains(QStringLiteral("TIFF"))) {
+    fmt = ExportImageFormat::Tiff;
+    if (!lower.endsWith(QStringLiteral(".tif")) && !lower.endsWith(QStringLiteral(".tiff"))) {
+      path += QStringLiteral(".tif");
+    }
+  } else {
+    fmt = ExportImageFormat::Png;
+    if (!lower.endsWith(QStringLiteral(".png"))) {
+      path += QStringLiteral(".png");
+    }
+  }
+
+  exportImageToFile(path, fmt, 95);
+}
+
+bool PaintingWorkspace::exportImageToFile(
+    const QString& filePath,
+    ExportImageFormat format,
+    int jpegQuality) {
+  if (isBusy() || filePath.trimmed().isEmpty()) {
+    return false;
+  }
+  auto compSurf = document_.buildExportCompositeSurface();
+  if (!compSurf || !compSurf->isValid()) {
+    return false;
+  }
+
+  const ColorAdjustmentStack adjustments = document_.colorAdjustments();
+  const QString fname = QFileInfo(filePath).fileName();
+  QString exportErr;
+  bool ok = false;
+  runBusyTask(
+      QStringLiteral("导出成品图片"),
+      fname,
+      QStringLiteral("正在导出成品图片…"),
+      0.05,
+      [&](const TaskProgressCallback& report) {
+        ok = exportImageSurface(
+            *compSurf, adjustments, filePath, format, jpegQuality, report, &exportErr);
+      });
+
+  if (!ok) {
+    if (isVisible()) {
+      QMessageBox::warning(
+          this,
+          QStringLiteral("导出失败"),
+          exportErr.isEmpty() ? QStringLiteral("导出成品图片失败。") : exportErr);
+    }
+    return false;
+  }
+
+  lastOpenDirectory_ = QFileInfo(filePath).absolutePath();
+  return true;
+}
+
+bool PaintingWorkspace::maybeSaveUnsavedChanges() {
+  // First let any in-flight background save complete cleanly before leaving or prompting
+  if (isSavingInBackground()) {
+    if (!waitForBackgroundSave()) {
+      return false;
+    }
+  }
+  if (!projectDirty_) {
+    return true;
+  }
+  const QMessageBox::StandardButton choice = QMessageBox::question(
+      this,
+      QStringLiteral("保存更改"),
+      QStringLiteral("当前项目有尚未保存的修改，是否在离开前保存为 .yunhua 项目？"),
+      QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
+      QMessageBox::Save);
+  if (choice == QMessageBox::Save) {
+    if (!saveProject()) {
+      return false;
+    }
+    return waitForBackgroundSave();
+  }
+  return choice == QMessageBox::Discard;
 }
 
 }  // namespace xuandu

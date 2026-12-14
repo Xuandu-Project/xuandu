@@ -5,10 +5,13 @@
 #include <QString>
 #include <QTemporaryDir>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <iostream>
+#include <mutex>
 #include <vector>
 
 #include "common/TestHelpers.h"
@@ -1288,6 +1291,89 @@ void testColorAdjustmentEngineAndCalibration() {
   CHECK(roundTrip == stack);
 }
 
+void testTiledPyramidRapidZoomGenerationPromotion() {
+  using namespace xuandu;
+
+  // Reproduces rapid mouse-wheel zooming: tile (0,1,1) is already in-flight for generation 1
+  // when generation bumps to 2 and requests the same still-visible tile again.
+  // The generation-2 callback MUST still fire so the canvas repaints without needing a pan.
+  std::mutex gateMutex;
+  std::condition_variable gateCv;
+  bool tileEntered = false;
+  bool releaseGate = false;
+
+  QImage overview(512, 512, QImage::Format_ARGB32_Premultiplied);
+  overview.fill(QColor(40, 60, 80));
+
+  auto pyramid = TiledImagePyramid::createDerived(
+      2048,
+      2048,
+      2,
+      overview,
+      [&](int tx, int ty) -> QImage {
+        if (tx == 1 && ty == 1) {
+          std::unique_lock<std::mutex> lock(gateMutex);
+          tileEntered = true;
+          gateCv.notify_all();
+          gateCv.wait_for(lock, std::chrono::seconds(5), [&]() { return releaseGate; });
+        }
+        QImage tile(kPyramidTileSize, kPyramidTileSize, QImage::Format_ARGB32_Premultiplied);
+        tile.fill(QColor(20 + tx * 40, 30 + ty * 40, 200));
+        return tile;
+      });
+  CHECK(pyramid != nullptr);
+  if (!pyramid) {
+    return;
+  }
+
+  std::mutex cbMutex;
+  std::condition_variable cbCv;
+  std::atomic<int> gen1Callbacks{0};
+  std::atomic<int> gen2Callbacks{0};
+
+  const TileKey centerTile{0, 1, 1};
+  pyramid->setActiveRequestGeneration(1);
+  pyramid->requestTileAsync(centerTile, 1, [&](const TileKey&) {
+    ++gen1Callbacks;
+    cbCv.notify_all();
+  });
+
+  {
+    std::unique_lock<std::mutex> lock(gateMutex);
+    CHECK(gateCv.wait_for(lock, std::chrono::seconds(5), [&]() { return tileEntered; }));
+  }
+
+  // User zooms another notch while tile (0,1,1) is mid-decode: generation bumps 1 -> 2.
+  pyramid->setActiveRequestGeneration(2);
+  pyramid->requestTileAsync(centerTile, 2, [&](const TileKey&) {
+    ++gen2Callbacks;
+    std::lock_guard<std::mutex> lock(cbMutex);
+    cbCv.notify_all();
+  });
+
+  {
+    std::lock_guard<std::mutex> lock(gateMutex);
+    releaseGate = true;
+  }
+  gateCv.notify_all();
+
+  {
+    std::unique_lock<std::mutex> lock(cbMutex);
+    CHECK(cbCv.wait_for(lock, std::chrono::seconds(5), [&]() { return gen2Callbacks.load() > 0; }));
+  }
+
+  CHECK(gen1Callbacks.load() == 0);
+  CHECK(gen2Callbacks.load() == 1);
+  CHECK(!pyramid->tryGetCachedTile(centerTile).isNull());
+
+  // Requesting an already-cached tile for the active generation must still trigger its callback
+  // immediately so no repaint can be missed between cache lookup and async submission.
+  int gen3Callbacks = 0;
+  pyramid->setActiveRequestGeneration(3);
+  pyramid->requestTileAsync(centerTile, 3, [&](const TileKey&) { ++gen3Callbacks; });
+  CHECK(gen3Callbacks == 1);
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -1303,6 +1389,7 @@ int main(int argc, char* argv[]) {
   testIccColorManagementAndTiledPyramid();
   testAiSettingsAndRestorationEngine();
   testColorAdjustmentEngineAndCalibration();
+  testTiledPyramidRapidZoomGenerationPromotion();
   if (xuandu_test::gFailures > 0) {
     std::cerr << xuandu_test::gFailures << " imaging check(s) failed.\n";
     return EXIT_FAILURE;

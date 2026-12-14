@@ -948,6 +948,12 @@ bool PaintingGpuSurface::drawTiledSurfaceStreamed(double dpr, const QPointF& off
 
   // Zoomed out far enough that resident overview already meets screen resolution -> zero streaming!
   if (desiredLevel >= ovLevel) {
+    if (lastStreamLevel_ != desiredLevel) {
+      lastStreamLevel_ = desiredLevel;
+      lastStreamTileRange_ = QRect();
+      ++tileRequestGeneration_;
+      pyramid->setActiveRequestGeneration(tileRequestGeneration_);
+    }
     drawTextureGrid(activeGrid_, false, dpr, offsetImg, true);
     return true;
   }

@@ -516,7 +516,7 @@ int PaintingDocumentModel::appendImageLayers(const std::vector<ImageLoadResult>&
 }
 
 bool PaintingDocumentModel::commitLayerImage(const QString& layerId, QImage updatedImage) {
-  if (layerId.isEmpty() || updatedImage.isNull()) {
+  if (layerId.isEmpty() || updatedImage.isNull() || isLayerEffectivelyLocked(layerId)) {
     return false;
   }
 
@@ -567,7 +567,7 @@ bool PaintingDocumentModel::commitLayerPatch(
       onProgress(stage, fraction);
     }
   };
-  if (layerId.isEmpty() || patch.isEmpty()) {
+  if (layerId.isEmpty() || patch.isEmpty() || isLayerEffectivelyLocked(layerId)) {
     return false;
   }
 
@@ -839,7 +839,7 @@ bool PaintingDocumentModel::clearSelectedPixels() {
     return false;
   }
   const PaintingLayerRecord* active = activeLayer();
-  if (!active) {
+  if (!active || isLayerEffectivelyLocked(active->id)) {
     return false;
   }
 
@@ -946,7 +946,7 @@ const PaintingLayerRecord* PaintingDocumentModel::layerViaSelection(bool cutFrom
     return nullptr;
   }
   const PaintingLayerRecord* active = activeLayer();
-  if (!active) {
+  if (!active || (cutFromSource && isLayerEffectivelyLocked(active->id))) {
     return nullptr;
   }
 
@@ -1311,7 +1311,8 @@ bool PaintingDocumentModel::commitAiRestoredPatch(
   }
 
   PaintingLayerRecord& targetLayer = targetGroup.layers[layerIdx];
-  if (!targetLayer.surface || !targetLayer.surface->isValid()) {
+  if (targetGroup.locked || targetLayer.locked || !targetLayer.surface ||
+      !targetLayer.surface->isValid()) {
     return false;
   }
 
@@ -1389,7 +1390,7 @@ bool PaintingDocumentModel::moveActiveContent(int dx, int dy, bool duplicate) {
     return false;
   }
   const PaintingLayerRecord* active = activeLayer();
-  if (!active) {
+  if (!active || isLayerEffectivelyLocked(active->id)) {
     return false;
   }
   if (!active->surface || !active->surface->isValid()) {
@@ -1590,6 +1591,171 @@ bool PaintingDocumentModel::alignActiveContent(MoveAlignMode mode) {
   }
 
   return moveActiveContent(dx, dy, false);
+}
+
+MoveDragVisualLayers PaintingDocumentModel::buildMoveDragVisualLayers() const {
+  MoveDragVisualLayers result;
+  const PaintingLayerRecord* active = activeLayer();
+  if (!active) {
+    return result;
+  }
+
+  result.activeLayerLocked = isLayerEffectivelyLocked(active->id);
+  result.activeSurface = active->surface;
+  result.activeOffset = QPoint(active->offsetX, active->offsetY);
+  if (present_.floatingSelection.isActive() && present_.floatingSelection.layerId == active->id) {
+    result.committedFloatingImage = present_.floatingSelection.pixels;
+    result.committedFloatingRectImg = present_.floatingSelection.currentRect();
+  }
+
+  std::size_t activeGroupIdx = present_.groups.size();
+  std::size_t activeLayerIdx = 0;
+  for (std::size_t g = 0; g < present_.groups.size(); ++g) {
+    const auto& layers = present_.groups[g].layers;
+    for (std::size_t l = 0; l < layers.size(); ++l) {
+      if (layers[l].id == active->id) {
+        activeGroupIdx = g;
+        activeLayerIdx = l;
+        break;
+      }
+    }
+    if (activeGroupIdx < present_.groups.size()) {
+      break;
+    }
+  }
+  if (activeGroupIdx >= present_.groups.size()) {
+    return result;
+  }
+
+  const auto& activeGroup = present_.groups[activeGroupIdx];
+  result.activeLayerVisible =
+      activeGroup.visible && activeGroup.opacity > 0 && active->visible && active->opacity > 0;
+  result.activeLayerOpacity =
+      std::clamp(static_cast<double>(activeGroup.opacity) / 100.0, 0.0, 1.0) *
+      std::clamp(static_cast<double>(active->opacity) / 100.0, 0.0, 1.0);
+
+  if (result.activeLayerLocked) {
+    return result;
+  }
+
+  auto hasDrawable = [&](const PaintingLayerRecord& layer) {
+    if (layer.surface && layer.surface->isValid()) {
+      return true;
+    }
+    return present_.floatingSelection.isActive() &&
+           present_.floatingSelection.layerId == layer.id;
+  };
+
+  int belowCount = 0;
+  int aboveCount = 0;
+  for (std::size_t g = 0; g < present_.groups.size(); ++g) {
+    const auto& group = present_.groups[g];
+    if (!group.visible || group.opacity <= 0) {
+      continue;
+    }
+    for (std::size_t l = 0; l < group.layers.size(); ++l) {
+      if (g == activeGroupIdx && l == activeLayerIdx) {
+        continue;
+      }
+      const auto& layer = group.layers[l];
+      if (!layer.visible || layer.opacity <= 0 || !hasDrawable(layer)) {
+        continue;
+      }
+      if (g < activeGroupIdx || (g == activeGroupIdx && l < activeLayerIdx)) {
+        ++belowCount;
+      } else {
+        ++aboveCount;
+      }
+    }
+  }
+
+  result.hasOtherVisibleLayers = (belowCount > 0 || aboveCount > 0);
+  if (!result.hasOtherVisibleLayers) {
+    return result;
+  }
+
+  const QSize dispSize = documentCanvasDisplaySize();
+  if (dispSize.width() <= 0 || dispSize.height() <= 0) {
+    return result;
+  }
+
+  auto makeSubsetSnapshot = [&](bool includeBelow, bool includeActive, bool includeAbove) {
+    PaintingDocumentSnapshot sub;
+    sub.selection = present_.selection;
+    sub.floatingSelection = present_.floatingSelection;
+    bool keptFloatingLayer = false;
+
+    for (std::size_t g = 0; g < present_.groups.size(); ++g) {
+      const auto& srcGroup = present_.groups[g];
+      PaintingGroupRecord dstGroup = srcGroup;
+      dstGroup.layers.clear();
+      for (std::size_t l = 0; l < srcGroup.layers.size(); ++l) {
+        const bool isBelow = (g < activeGroupIdx || (g == activeGroupIdx && l < activeLayerIdx));
+        const bool isActive = (g == activeGroupIdx && l == activeLayerIdx);
+        const bool isAbove = !isBelow && !isActive;
+        if ((isBelow && includeBelow) || (isActive && includeActive) || (isAbove && includeAbove)) {
+          if (sub.floatingSelection.isActive() &&
+              sub.floatingSelection.layerId == srcGroup.layers[l].id) {
+            keptFloatingLayer = true;
+          }
+          dstGroup.layers.push_back(srcGroup.layers[l]);
+        }
+      }
+      if (!dstGroup.layers.empty()) {
+        sub.groups.push_back(std::move(dstGroup));
+      }
+    }
+    if (!keptFloatingLayer) {
+      sub.floatingSelection = {};
+    }
+    return sub;
+  };
+
+  if (belowCount > 0) {
+    const PaintingDocumentSnapshot belowSnap = makeSubsetSnapshot(true, false, false);
+    result.belowSurface = compositor::buildCompositeDisplaySurface(
+        belowSnap, active, dispSize, result.belowOffset);
+  }
+
+  if (aboveCount > 0) {
+    const PaintingDocumentSnapshot aboveSnap = makeSubsetSnapshot(false, false, true);
+    result.aboveImage =
+        compositor::compositeVisibleLayersTight(aboveSnap, dispSize, result.aboveRectImg);
+  }
+
+  // Lazy builder for stationary base containing layers below + active layer (e.g. selection moves)
+  auto belowAndActiveSnap =
+      std::make_shared<PaintingDocumentSnapshot>(makeSubsetSnapshot(true, true, false));
+  const QString activeId = active->id;
+  const PaintingLayerRecord activeRefCopy = *active;
+  result.buildStationaryBaseWithActive =
+      [belowAndActiveSnap, activeId, activeRefCopy, dispSize](
+          const QRect& cutRectLocal,
+          const QImage& cutPatch,
+          bool includeCommittedFloating,
+          QPoint& outOffset) -> std::shared_ptr<const ImageSurface> {
+    PaintingDocumentSnapshot snap = *belowAndActiveSnap;
+    if (!includeCommittedFloating && snap.floatingSelection.isActive() &&
+        snap.floatingSelection.layerId == activeId) {
+      snap.floatingSelection = {};
+    }
+    if (!cutRectLocal.isEmpty() && !cutPatch.isNull()) {
+      for (auto& group : snap.groups) {
+        for (auto& layer : group.layers) {
+          if (layer.id == activeId && layer.surface && layer.surface->isValid()) {
+            auto patched = layer.surface->withPatchedRegion(cutRectLocal, cutPatch);
+            if (patched && patched->isValid()) {
+              layer.surface = std::move(patched);
+            }
+            break;
+          }
+        }
+      }
+    }
+    return compositor::buildCompositeDisplaySurface(snap, &activeRefCopy, dispSize, outOffset);
+  };
+
+  return result;
 }
 
 QImage PaintingDocumentModel::buildLayerTargetImage(const QString& layerId) const {
@@ -1808,7 +1974,7 @@ bool PaintingDocumentModel::deleteLayers(const std::vector<QString>& layerIds) {
   std::unordered_set<QString> deleteSet;
   deleteSet.reserve(layerIds.size());
   for (const QString& id : layerIds) {
-    if (!id.isEmpty()) {
+    if (!id.isEmpty() && !isLayerEffectivelyLocked(id)) {
       deleteSet.insert(id);
     }
   }
@@ -1918,6 +2084,24 @@ bool PaintingDocumentModel::redo() {
   return true;
 }
 
+PaintingDocumentSnapshot PaintingDocumentModel::exportSnapshotForSave() const {
+  PaintingDocumentSnapshot snap = present_;
+  flattenFloatingIntoSnapshot(snap);
+  return snap;
+}
+
+void PaintingDocumentModel::loadFromProjectSnapshot(
+    PaintingDocumentSnapshot snapshot,
+    std::vector<ColorSamplerPoint> samplers) {
+  if (snapshot.groups.empty()) {
+    snapshot.groups.push_back({kDefaultGroupId, QStringLiteral("组 1"), {}});
+  }
+  present_ = std::move(snapshot);
+  colorSamplers_ = std::move(samplers);
+  undoStack_.clear();
+  redoStack_.clear();
+}
+
 std::vector<TrackGroupUiItem> PaintingDocumentModel::toTrackGroupUiItems() const {
   std::vector<TrackGroupUiItem> uiGroups;
   uiGroups.reserve(present_.groups.size());
@@ -1926,6 +2110,10 @@ std::vector<TrackGroupUiItem> PaintingDocumentModel::toTrackGroupUiItems() const
     TrackGroupUiItem uiGroup;
     uiGroup.id = group.id;
     uiGroup.label = group.label;
+    uiGroup.visible = group.visible;
+    uiGroup.locked = group.locked;
+    uiGroup.opacity = group.opacity;
+    uiGroup.blendMode = group.blendMode;
     uiGroup.layers.reserve(group.layers.size());
 
     for (const auto& layer : group.layers) {
@@ -1935,6 +2123,12 @@ std::vector<TrackGroupUiItem> PaintingDocumentModel::toTrackGroupUiItems() const
       uiLayer.kind = layer.kind;
       uiLayer.width = layer.width;
       uiLayer.height = layer.height;
+      uiLayer.visible = layer.visible;
+      uiLayer.effectivelyVisible = group.visible && layer.visible;
+      uiLayer.locked = layer.locked;
+      uiLayer.effectivelyLocked = group.locked || layer.locked;
+      uiLayer.opacity = layer.opacity;
+      uiLayer.blendMode = layer.blendMode;
       if (layer.surface) {
         uiLayer.thumbnail = layer.surface->thumbnail();
         uiLayer.fileSizeBytes = layer.surface->fileSizeBytes();
@@ -2197,8 +2391,8 @@ bool PaintingDocumentModel::bakeColorAdjustmentsToActiveLayer() {
     return false;
   }
   const PaintingLayerRecord* active = activeLayer();
-  if (!active || active->kind != PaintingLayerKind::Image || !active->surface ||
-      !active->surface->isValid()) {
+  if (!active || isLayerEffectivelyLocked(active->id) || active->kind != PaintingLayerKind::Image ||
+      !active->surface || !active->surface->isValid()) {
     return false;
   }
 
@@ -2234,33 +2428,26 @@ bool PaintingDocumentModel::bakeColorAdjustmentsToActiveLayer() {
 QColor PaintingDocumentModel::sampleRawCanvasColor(
     const QPointF& canvasPos,
     EyedropperSampleSize sampleSize) const {
-  const PaintingLayerRecord* active = activeLayer();
-  if (!active || active->kind != PaintingLayerKind::Image || !active->surface ||
-      !active->surface->isValid()) {
+  const QSize canvasSize = documentCanvasDisplaySize();
+  if (canvasSize.width() <= 0 || canvasSize.height() <= 0) {
     return {};
   }
 
-  const int surfW = active->surface->displayWidth();
-  const int surfH = active->surface->displayHeight();
-  if (surfW <= 0 || surfH <= 0) {
-    return {};
-  }
-
-  const int cx = static_cast<int>(std::floor(canvasPos.x())) - active->offsetX;
-  const int cy = static_cast<int>(std::floor(canvasPos.y())) - active->offsetY;
-  if (cx < 0 || cy < 0 || cx >= surfW || cy >= surfH) {
+  const int cx = static_cast<int>(std::floor(canvasPos.x()));
+  const int cy = static_cast<int>(std::floor(canvasPos.y()));
+  if (cx < 0 || cy < 0 || cx >= canvasSize.width() || cy >= canvasSize.height()) {
     return {};
   }
 
   const int kernel = std::max(1, static_cast<int>(sampleSize));
   const int half = kernel / 2;
-  const QRect region =
-      QRect(cx - half, cy - half, kernel, kernel).intersected(QRect(0, 0, surfW, surfH));
+  const QRect region = QRect(cx - half, cy - half, kernel, kernel)
+                           .intersected(QRect(0, 0, canvasSize.width(), canvasSize.height()));
   if (region.isEmpty()) {
     return {};
   }
 
-  const QImage patch = active->surface->readRegion(region);
+  const QImage patch = compositeDocumentRegion(present_, region);
   if (patch.isNull()) {
     return {};
   }
@@ -2394,6 +2581,996 @@ bool PaintingDocumentModel::removeColorSampler(int index) {
 
 void PaintingDocumentModel::clearColorSamplers() {
   colorSamplers_.clear();
+}
+
+QSize PaintingDocumentModel::documentCanvasDisplaySize() const {
+  if (const PaintingLayerRecord* active = activeLayer()) {
+    const QSize sz = resolveLayerCanvasDisplaySize(*active);
+    if (!sz.isEmpty()) {
+      return sz;
+    }
+  }
+  for (const auto& group : present_.groups) {
+    for (const auto& layer : group.layers) {
+      const QSize sz = resolveLayerCanvasDisplaySize(layer);
+      if (!sz.isEmpty()) {
+        return sz;
+      }
+    }
+  }
+  return {};
+}
+
+bool PaintingDocumentModel::isLayerEffectivelyVisible(const QString& layerId) const {
+  if (layerId.isEmpty()) {
+    return false;
+  }
+  for (const auto& group : present_.groups) {
+    for (const auto& layer : group.layers) {
+      if (layer.id == layerId) {
+        return group.visible && layer.visible;
+      }
+    }
+  }
+  return false;
+}
+
+bool PaintingDocumentModel::isLayerEffectivelyLocked(const QString& layerId) const {
+  if (layerId.isEmpty()) {
+    return false;
+  }
+  for (const auto& group : present_.groups) {
+    for (const auto& layer : group.layers) {
+      if (layer.id == layerId) {
+        return group.locked || layer.locked;
+      }
+    }
+  }
+  return false;
+}
+
+bool PaintingDocumentModel::isActiveLayerEditable(QString* outReason) const {
+  const PaintingLayerRecord* active = activeLayer();
+  if (!active) {
+    if (outReason) {
+      *outReason = QStringLiteral("当前没有选中的图层。");
+    }
+    return false;
+  }
+  if (isLayerEffectivelyLocked(active->id)) {
+    if (outReason) {
+      *outReason = QStringLiteral("当前图层或所属组已锁定，请先解锁后再编辑。");
+    }
+    return false;
+  }
+  return true;
+}
+
+std::shared_ptr<const ImageSurface> PaintingDocumentModel::buildCompositeDisplaySurface(
+    QPoint& outSurfaceOffset) const {
+  return compositor::buildCompositeDisplaySurface(
+      present_, activeLayer(), documentCanvasDisplaySize(), outSurfaceOffset);
+}
+
+std::shared_ptr<const ImageSurface> PaintingDocumentModel::buildExportCompositeSurface() const {
+  int maxW = 0;
+  int maxH = 0;
+  const PaintingLayerRecord* largestRef = nullptr;
+  for (const auto& group : present_.groups) {
+    if (!group.visible || group.opacity <= 0) {
+      continue;
+    }
+    for (const auto& layer : group.layers) {
+      if (!layer.visible || layer.opacity <= 0) {
+        continue;
+      }
+      const QSize sz = resolveLayerCanvasDisplaySize(layer);
+      if (sz.width() > maxW || sz.height() > maxH) {
+        maxW = std::max(maxW, sz.width());
+        maxH = std::max(maxH, sz.height());
+        largestRef = &layer;
+      }
+    }
+  }
+  if (maxW <= 0 || maxH <= 0) {
+    return nullptr;
+  }
+  QPoint unusedOffset;
+  return compositor::buildCompositeDisplaySurface(
+      present_, largestRef ? largestRef : activeLayer(), QSize(maxW, maxH), unusedOffset);
+}
+
+bool PaintingDocumentModel::setLayerVisible(const QString& layerId, bool visible) {
+  if (layerId.isEmpty()) {
+    return false;
+  }
+  PaintingDocumentSnapshot next = present_;
+  bool changed = false;
+  for (auto& group : next.groups) {
+    for (auto& layer : group.layers) {
+      if (layer.id == layerId) {
+        if (layer.visible == visible) {
+          return false;
+        }
+        layer.visible = visible;
+        changed = true;
+        break;
+      }
+    }
+    if (changed) {
+      break;
+    }
+  }
+  if (!changed) {
+    return false;
+  }
+  commitState(std::move(next), visible ? QStringLiteral("显示图层") : QStringLiteral("隐藏图层"));
+  return true;
+}
+
+bool PaintingDocumentModel::soloLayerVisibility(const QString& layerId) {
+  if (findLayerById(layerId) == nullptr) {
+    return false;
+  }
+  // Check whether `layerId` is already the ONLY effectively visible layer
+  bool targetVis = false;
+  bool anyOtherVis = false;
+  for (const auto& group : present_.groups) {
+    for (const auto& layer : group.layers) {
+      const bool eff = group.visible && layer.visible;
+      if (layer.id == layerId) {
+        targetVis = eff;
+      } else if (eff) {
+        anyOtherVis = true;
+      }
+    }
+  }
+
+  PaintingDocumentSnapshot next = present_;
+  if (targetVis && !anyOtherVis) {
+    // Already soloed -> restore all groups & layers to visible
+    for (auto& group : next.groups) {
+      group.visible = true;
+      for (auto& layer : group.layers) {
+        layer.visible = true;
+      }
+    }
+    commitState(std::move(next), QStringLiteral("显示全部图层"));
+    return true;
+  }
+
+  // Solo target layer (ensure its parent group is also visible)
+  for (auto& group : next.groups) {
+    bool containsTarget = false;
+    for (auto& layer : group.layers) {
+      if (layer.id == layerId) {
+        layer.visible = true;
+        containsTarget = true;
+      } else {
+        layer.visible = false;
+      }
+    }
+    if (containsTarget) {
+      group.visible = true;
+    }
+  }
+  commitState(std::move(next), QStringLiteral("独奏显示图层"));
+  return true;
+}
+
+bool PaintingDocumentModel::setLayerLocked(const QString& layerId, bool locked) {
+  if (layerId.isEmpty()) {
+    return false;
+  }
+  PaintingDocumentSnapshot next = present_;
+  bool changed = false;
+  for (auto& group : next.groups) {
+    for (auto& layer : group.layers) {
+      if (layer.id == layerId) {
+        if (layer.locked == locked) {
+          return false;
+        }
+        layer.locked = locked;
+        changed = true;
+        break;
+      }
+    }
+    if (changed) {
+      break;
+    }
+  }
+  if (!changed) {
+    return false;
+  }
+  commitState(std::move(next), locked ? QStringLiteral("锁定图层") : QStringLiteral("解锁图层"));
+  return true;
+}
+
+bool PaintingDocumentModel::setLayerOpacity(const QString& layerId, int opacity) {
+  if (layerId.isEmpty()) {
+    return false;
+  }
+  const int clamped = std::clamp(opacity, 0, 100);
+  PaintingDocumentSnapshot next = present_;
+  bool changed = false;
+  for (auto& group : next.groups) {
+    for (auto& layer : group.layers) {
+      if (layer.id == layerId) {
+        if (layer.opacity == clamped) {
+          return false;
+        }
+        layer.opacity = clamped;
+        changed = true;
+        break;
+      }
+    }
+    if (changed) {
+      break;
+    }
+  }
+  if (!changed) {
+    return false;
+  }
+  commitState(std::move(next), QStringLiteral("更改图层不透明度"));
+  return true;
+}
+
+bool PaintingDocumentModel::setLayerBlendMode(const QString& layerId, LayerBlendMode mode) {
+  if (layerId.isEmpty() || mode == LayerBlendMode::PassThrough) {
+    return false;
+  }
+  PaintingDocumentSnapshot next = present_;
+  bool changed = false;
+  for (auto& group : next.groups) {
+    for (auto& layer : group.layers) {
+      if (layer.id == layerId) {
+        if (layer.blendMode == mode) {
+          return false;
+        }
+        layer.blendMode = mode;
+        changed = true;
+        break;
+      }
+    }
+    if (changed) {
+      break;
+    }
+  }
+  if (!changed) {
+    return false;
+  }
+  commitState(std::move(next), QStringLiteral("更改混合模式"));
+  return true;
+}
+
+bool PaintingDocumentModel::renameLayer(const QString& layerId, const QString& newName) {
+  const QString trimmed = newName.trimmed();
+  if (layerId.isEmpty() || trimmed.isEmpty()) {
+    return false;
+  }
+  PaintingDocumentSnapshot next = present_;
+  bool changed = false;
+  for (auto& group : next.groups) {
+    for (auto& layer : group.layers) {
+      if (layer.id == layerId) {
+        if (layer.name == trimmed) {
+          return false;
+        }
+        layer.name = trimmed;
+        changed = true;
+        break;
+      }
+    }
+    if (changed) {
+      break;
+    }
+  }
+  if (!changed) {
+    return false;
+  }
+  commitState(std::move(next), QStringLiteral("重命名图层"));
+  return true;
+}
+
+bool PaintingDocumentModel::arrangeSelectedLayers(LayerArrangeAction action) {
+  if (present_.selection.selectedLayerIds.empty()) {
+    return false;
+  }
+  const PaintingLayerRecord* active = activeLayer();
+  if (!active) {
+    return false;
+  }
+  const std::size_t gIdx = findGroupIndexForLayer(present_, active->id);
+  if (gIdx >= present_.groups.size()) {
+    return false;
+  }
+  const auto& group = present_.groups[gIdx];
+  const int count = static_cast<int>(group.layers.size());
+  if (count <= 1) {
+    return false;
+  }
+
+  std::vector<QString> selInGroup;
+  int minIdx = count;
+  int maxIdx = -1;
+  for (int i = 0; i < count; ++i) {
+    if (containsId(present_.selection.selectedLayerIds, group.layers[static_cast<std::size_t>(i)].id)) {
+      selInGroup.push_back(group.layers[static_cast<std::size_t>(i)].id);
+      minIdx = std::min(minIdx, i);
+      maxIdx = std::max(maxIdx, i);
+    }
+  }
+  if (selInGroup.empty()) {
+    return false;
+  }
+
+  int targetSlot = 0;
+  switch (action) {
+    case LayerArrangeAction::BringToFront:
+      targetSlot = count;
+      break;
+    case LayerArrangeAction::StepForward:
+      if (maxIdx >= count - 1) {
+        return false;
+      }
+      targetSlot = maxIdx + 2;
+      break;
+    case LayerArrangeAction::StepBackward:
+      if (minIdx <= 0) {
+        return false;
+      }
+      targetSlot = minIdx - 1;
+      break;
+    case LayerArrangeAction::SendToBack:
+      targetSlot = 0;
+      break;
+  }
+  return moveLayers(selInGroup, group.id, targetSlot);
+}
+
+bool PaintingDocumentModel::setGroupVisible(const QString& groupId, bool visible) {
+  const std::size_t idx = findGroupIndex(present_, groupId);
+  if (idx >= present_.groups.size() || present_.groups[idx].visible == visible) {
+    return false;
+  }
+  PaintingDocumentSnapshot next = present_;
+  next.groups[idx].visible = visible;
+  commitState(std::move(next), visible ? QStringLiteral("显示图层组") : QStringLiteral("隐藏图层组"));
+  return true;
+}
+
+bool PaintingDocumentModel::setGroupLocked(const QString& groupId, bool locked) {
+  const std::size_t idx = findGroupIndex(present_, groupId);
+  if (idx >= present_.groups.size() || present_.groups[idx].locked == locked) {
+    return false;
+  }
+  PaintingDocumentSnapshot next = present_;
+  next.groups[idx].locked = locked;
+  commitState(std::move(next), locked ? QStringLiteral("锁定图层组") : QStringLiteral("解锁图层组"));
+  return true;
+}
+
+bool PaintingDocumentModel::setGroupOpacity(const QString& groupId, int opacity) {
+  const int clamped = std::clamp(opacity, 0, 100);
+  const std::size_t idx = findGroupIndex(present_, groupId);
+  if (idx >= present_.groups.size() || present_.groups[idx].opacity == clamped) {
+    return false;
+  }
+  PaintingDocumentSnapshot next = present_;
+  next.groups[idx].opacity = clamped;
+  commitState(std::move(next), QStringLiteral("更改组不透明度"));
+  return true;
+}
+
+bool PaintingDocumentModel::setGroupBlendMode(const QString& groupId, LayerBlendMode mode) {
+  const std::size_t idx = findGroupIndex(present_, groupId);
+  if (idx >= present_.groups.size() || present_.groups[idx].blendMode == mode) {
+    return false;
+  }
+  PaintingDocumentSnapshot next = present_;
+  next.groups[idx].blendMode = mode;
+  commitState(std::move(next), QStringLiteral("更改组混合模式"));
+  return true;
+}
+
+bool PaintingDocumentModel::renameGroup(const QString& groupId, const QString& newLabel) {
+  const QString trimmed = newLabel.trimmed();
+  const std::size_t idx = findGroupIndex(present_, groupId);
+  if (trimmed.isEmpty() || idx >= present_.groups.size() || present_.groups[idx].label == trimmed) {
+    return false;
+  }
+  PaintingDocumentSnapshot next = present_;
+  next.groups[idx].label = trimmed;
+  commitState(std::move(next), QStringLiteral("重命名图层组"));
+  return true;
+}
+
+bool PaintingDocumentModel::moveGroup(const QString& groupId, int targetIndex) {
+  const std::size_t srcIdx = findGroupIndex(present_, groupId);
+  if (srcIdx >= present_.groups.size() || present_.groups.size() <= 1) {
+    return false;
+  }
+  const int count = static_cast<int>(present_.groups.size());
+  const int dstIdx = std::clamp(targetIndex, 0, count - 1);
+  if (dstIdx == static_cast<int>(srcIdx)) {
+    return false;
+  }
+  PaintingDocumentSnapshot next = present_;
+  PaintingGroupRecord moved = std::move(next.groups[srcIdx]);
+  next.groups.erase(next.groups.begin() + static_cast<std::ptrdiff_t>(srcIdx));
+  next.groups.insert(next.groups.begin() + dstIdx, std::move(moved));
+  commitState(std::move(next), QStringLiteral("调整图层组顺序"));
+  return true;
+}
+
+bool PaintingDocumentModel::ungroupLayers(const QString& groupId) {
+  const std::size_t idx = findGroupIndex(present_, groupId);
+  if (idx >= present_.groups.size() || present_.groups.size() <= 1) {
+    return false;
+  }
+  if (present_.groups[idx].locked) {
+    return false;
+  }
+
+  PaintingDocumentSnapshot next = present_;
+  PaintingGroupRecord dissolving = std::move(next.groups[idx]);
+  next.groups.erase(next.groups.begin() + static_cast<std::ptrdiff_t>(idx));
+
+  // Release children into the immediately preceding group (or group 0 if dissolving group 0)
+  const std::size_t destIdx = (idx > 0) ? (idx - 1) : 0;
+  auto& destGroup = next.groups[destIdx];
+  std::vector<QString> releasedIds;
+  releasedIds.reserve(dissolving.layers.size());
+  for (auto& layer : dissolving.layers) {
+    layer.groupId = destGroup.id;
+    releasedIds.push_back(layer.id);
+    destGroup.layers.push_back(std::move(layer));
+  }
+
+  if (!releasedIds.empty()) {
+    next.selection.selectedLayerIds = releasedIds;
+    next.selection.selectedGroupId.clear();
+    next.selection.anchorLayerId = releasedIds.back();
+  } else {
+    next.selection.selectedLayerIds.clear();
+    next.selection.selectedGroupId = destGroup.id;
+    next.selection.anchorLayerId.clear();
+  }
+
+  commitState(std::move(next), QStringLiteral("取消图层编组"));
+  return true;
+}
+
+bool PaintingDocumentModel::deleteGroup(const QString& groupId, bool deleteContents) {
+  const std::size_t idx = findGroupIndex(present_, groupId);
+  if (idx >= present_.groups.size()) {
+    return false;
+  }
+  const auto& grp = present_.groups[idx];
+  if (grp.locked) {
+    return false;
+  }
+  if (deleteContents) {
+    for (const auto& l : grp.layers) {
+      if (l.locked) {
+        return false;
+      }
+    }
+  } else if (present_.groups.size() > 1) {
+    return ungroupLayers(groupId);
+  } else {
+    // Only 1 group left and user chose "delete group only" -> nothing to dissolve into
+    return false;
+  }
+
+  PaintingDocumentSnapshot next = present_;
+  if (next.floatingSelection.isActive()) {
+    for (const auto& l : next.groups[idx].layers) {
+      if (l.id == next.floatingSelection.layerId) {
+        next.floatingSelection = {};
+        break;
+      }
+    }
+  }
+  next.groups.erase(next.groups.begin() + static_cast<std::ptrdiff_t>(idx));
+  if (next.groups.empty()) {
+    next.groups.push_back({kDefaultGroupId, QStringLiteral("组 1"), {}});
+  }
+
+  // Re-establish valid selection
+  next.selection.selectedLayerIds.clear();
+  next.selection.anchorLayerId.clear();
+  const std::size_t pickG = std::min(idx, next.groups.size() - 1);
+  if (!next.groups[pickG].layers.empty()) {
+    const QString lid = next.groups[pickG].layers.back().id;
+    next.selection.selectedLayerIds = {lid};
+    next.selection.selectedGroupId.clear();
+    next.selection.anchorLayerId = lid;
+  } else {
+    next.selection.selectedGroupId = next.groups[pickG].id;
+    next.selectionMask.reset();
+    next.floatingSelection = {};
+  }
+
+  commitState(std::move(next), QStringLiteral("删除图层组"));
+  return true;
+}
+
+bool PaintingDocumentModel::mergeGroup(const QString& groupId) {
+  const std::size_t idx = findGroupIndex(present_, groupId);
+  if (idx >= present_.groups.size()) {
+    return false;
+  }
+  const auto& grp = present_.groups[idx];
+  if (grp.locked || grp.layers.empty()) {
+    return false;
+  }
+
+  PaintingDocumentSnapshot next = present_;
+  flattenFloatingIntoSnapshot(next);
+
+  const QSize canvasSize = documentCanvasDisplaySize();
+  if (canvasSize.isEmpty()) {
+    return false;
+  }
+
+  PaintingDocumentSnapshot groupOnly;
+  groupOnly.groups.push_back(next.groups[idx]);
+  groupOnly.groups[0].visible = true;  // Composite group contents respecting its opacity/blend
+  QPoint offset;
+  auto mergedSurf = compositor::buildCompositeDisplaySurface(
+      groupOnly, &next.groups[idx].layers.back(), canvasSize, offset);
+  if (!mergedSurf || !mergedSurf->isValid()) {
+    return false;
+  }
+
+  const PaintingLayerRecord& ref = next.groups[idx].layers.back();
+  PaintingLayerRecord merged;
+  merged.id = generateUuid();
+  merged.groupId = next.groups[idx].id;
+  merged.kind = PaintingLayerKind::Image;
+  merged.name = next.groups[idx].label;
+  merged.width = ref.width > 0 ? ref.width : canvasSize.width();
+  merged.height = ref.height > 0 ? ref.height : canvasSize.height();
+  merged.canvasDisplayWidth = canvasSize.width();
+  merged.canvasDisplayHeight = canvasSize.height();
+  merged.offsetX = offset.x();
+  merged.offsetY = offset.y();
+  merged.visible = next.groups[idx].visible;
+  merged.opacity = 100;
+  merged.blendMode = LayerBlendMode::Normal;
+  merged.surface = std::move(mergedSurf);
+
+  const QString mergedId = merged.id;
+  next.groups[idx].layers.clear();
+  next.groups[idx].layers.push_back(std::move(merged));
+  next.groups[idx].opacity = 100;
+  next.groups[idx].blendMode = LayerBlendMode::PassThrough;
+
+  next.selection.selectedLayerIds = {mergedId};
+  next.selection.selectedGroupId.clear();
+  next.selection.anchorLayerId = mergedId;
+
+  commitState(std::move(next), QStringLiteral("合并图层组"));
+  return true;
+}
+
+bool PaintingDocumentModel::canMergeDownOrSelected() const {
+  if (!present_.selection.selectedGroupId.isEmpty() &&
+      present_.selection.selectedLayerIds.empty()) {
+    const auto* g = findGroupById(present_.selection.selectedGroupId);
+    return g != nullptr && !g->locked && !g->layers.empty();
+  }
+  if (present_.selection.selectedLayerIds.size() >= 2) {
+    int unlockedCount = 0;
+    for (const QString& id : present_.selection.selectedLayerIds) {
+      if (!isLayerEffectivelyLocked(id)) {
+        ++unlockedCount;
+      }
+    }
+    return unlockedCount >= 2;
+  }
+  const PaintingLayerRecord* active = activeLayer();
+  if (!active || isLayerEffectivelyLocked(active->id) || !isLayerEffectivelyVisible(active->id)) {
+    return false;
+  }
+  const std::size_t gIdx = findGroupIndexForLayer(present_, active->id);
+  if (gIdx >= present_.groups.size()) {
+    return false;
+  }
+  const auto& layers = present_.groups[gIdx].layers;
+  for (std::size_t i = 0; i < layers.size(); ++i) {
+    if (layers[i].id == active->id) {
+      if (i == 0) {
+        return false;
+      }
+      const auto& below = layers[i - 1];
+      return below.visible && !below.locked;
+    }
+  }
+  return false;
+}
+
+bool PaintingDocumentModel::canMergeVisible() const {
+  int visibleCount = 0;
+  for (const auto& g : present_.groups) {
+    if (!g.visible) {
+      continue;
+    }
+    for (const auto& l : g.layers) {
+      if (l.visible) {
+        ++visibleCount;
+      }
+    }
+  }
+  return visibleCount >= 1;
+}
+
+bool PaintingDocumentModel::canUngroupActive() const {
+  if (present_.groups.size() <= 1) {
+    return false;
+  }
+  if (!present_.selection.selectedGroupId.isEmpty()) {
+    const auto* g = findGroupById(present_.selection.selectedGroupId);
+    return g != nullptr && !g->locked;
+  }
+  if (const auto* active = activeLayer()) {
+    const auto* g = findGroupById(active->groupId);
+    return g != nullptr && !g->locked;
+  }
+  return false;
+}
+
+bool PaintingDocumentModel::mergeDownOrSelected() {
+  // Case 1: Group selected -> Merge Group (PS Ctrl+E on group)
+  if (!present_.selection.selectedGroupId.isEmpty() &&
+      present_.selection.selectedLayerIds.empty()) {
+    return mergeGroup(present_.selection.selectedGroupId);
+  }
+
+  PaintingDocumentSnapshot next = present_;
+  flattenFloatingIntoSnapshot(next);
+  const QSize canvasSize = documentCanvasDisplaySize();
+  if (canvasSize.isEmpty()) {
+    return false;
+  }
+
+  // Case 2: Multiple layers selected -> Merge Selected Layers (PS Ctrl+E)
+  if (next.selection.selectedLayerIds.size() >= 2) {
+    std::unordered_set<QString> selSet(
+        next.selection.selectedLayerIds.begin(), next.selection.selectedLayerIds.end());
+    std::vector<const PaintingLayerRecord*> toMerge;
+    std::size_t destGroupIdx = next.groups.size();
+    std::size_t destLayerIdx = 0;
+    QString mergedName;
+
+    for (std::size_t g = 0; g < next.groups.size(); ++g) {
+      if (next.groups[g].locked) {
+        continue;
+      }
+      for (std::size_t i = 0; i < next.groups[g].layers.size(); ++i) {
+        const auto& l = next.groups[g].layers[i];
+        if (selSet.contains(l.id) && !l.locked) {
+          toMerge.push_back(&l);
+          destGroupIdx = g;
+          destLayerIdx = i;
+          mergedName = l.name;
+        }
+      }
+    }
+    if (toMerge.size() < 2 || destGroupIdx >= next.groups.size()) {
+      return false;
+    }
+
+    PaintingDocumentSnapshot subset;
+    PaintingGroupRecord tmpGrp;
+    tmpGrp.id = QStringLiteral("merge-subset");
+    for (const auto* lp : toMerge) {
+      PaintingLayerRecord c = *lp;
+      c.visible = true;
+      tmpGrp.layers.push_back(std::move(c));
+    }
+    subset.groups.push_back(std::move(tmpGrp));
+
+    QPoint offset;
+    auto mergedSurf =
+        compositor::buildCompositeDisplaySurface(subset, toMerge.back(), canvasSize, offset);
+    if (!mergedSurf || !mergedSurf->isValid()) {
+      return false;
+    }
+
+    PaintingLayerRecord merged = *toMerge.back();
+    merged.id = generateUuid();
+    merged.groupId = next.groups[destGroupIdx].id;
+    merged.kind = PaintingLayerKind::Image;
+    merged.name = mergedName;
+    merged.canvasDisplayWidth = canvasSize.width();
+    merged.canvasDisplayHeight = canvasSize.height();
+    merged.offsetX = offset.x();
+    merged.offsetY = offset.y();
+    merged.visible = true;
+    merged.locked = false;
+    merged.opacity = 100;
+    merged.blendMode = LayerBlendMode::Normal;
+    merged.surface = std::move(mergedSurf);
+    const QString mergedId = merged.id;
+
+    // Remove all merged layers and insert `merged` at the position of the topmost merged layer
+    std::size_t insertPos = 0;
+    for (std::size_t g = 0; g < next.groups.size(); ++g) {
+      auto& layers = next.groups[g].layers;
+      std::vector<PaintingLayerRecord> kept;
+      for (std::size_t i = 0; i < layers.size(); ++i) {
+        if (selSet.contains(layers[i].id) && !layers[i].locked && !next.groups[g].locked) {
+          if (g == destGroupIdx && i <= destLayerIdx) {
+            insertPos = kept.size();
+          }
+        } else {
+          kept.push_back(std::move(layers[i]));
+        }
+      }
+      layers = std::move(kept);
+    }
+
+    auto& destLayers = next.groups[destGroupIdx].layers;
+    insertPos = std::min(insertPos, destLayers.size());
+    destLayers.insert(destLayers.begin() + static_cast<std::ptrdiff_t>(insertPos), std::move(merged));
+
+    next.selection.selectedLayerIds = {mergedId};
+    next.selection.selectedGroupId.clear();
+    next.selection.anchorLayerId = mergedId;
+
+    commitState(std::move(next), QStringLiteral("合并选中图层"));
+    return true;
+  }
+
+  // Case 3: Single layer selected -> Merge Down into the visible layer directly beneath it (PS Ctrl+E)
+  const PaintingLayerRecord* active = activeLayer();
+  if (!active || isLayerEffectivelyLocked(active->id) || !isLayerEffectivelyVisible(active->id)) {
+    return false;
+  }
+  const std::size_t gIdx = findGroupIndexForLayer(next, active->id);
+  if (gIdx >= next.groups.size()) {
+    return false;
+  }
+  auto& layers = next.groups[gIdx].layers;
+  std::size_t aIdx = layers.size();
+  for (std::size_t i = 0; i < layers.size(); ++i) {
+    if (layers[i].id == active->id) {
+      aIdx = i;
+      break;
+    }
+  }
+  if (aIdx == 0 || aIdx >= layers.size()) {
+    return false;
+  }
+  const PaintingLayerRecord& below = layers[aIdx - 1];
+  const PaintingLayerRecord& top = layers[aIdx];
+  if (!below.visible || below.locked) {
+    return false;
+  }
+
+  PaintingDocumentSnapshot pairSnap;
+  PaintingGroupRecord pairGrp;
+  pairGrp.id = QStringLiteral("merge-down-pair");
+  pairGrp.layers.push_back(below);
+  pairGrp.layers.push_back(top);
+  pairSnap.groups.push_back(std::move(pairGrp));
+
+  QPoint offset;
+  auto mergedSurf = compositor::buildCompositeDisplaySurface(pairSnap, &below, canvasSize, offset);
+  if (!mergedSurf || !mergedSurf->isValid()) {
+    return false;
+  }
+
+  PaintingLayerRecord merged = below;
+  merged.kind = PaintingLayerKind::Image;
+  merged.canvasDisplayWidth = canvasSize.width();
+  merged.canvasDisplayHeight = canvasSize.height();
+  merged.offsetX = offset.x();
+  merged.offsetY = offset.y();
+  merged.opacity = 100;
+  merged.blendMode = LayerBlendMode::Normal;
+  merged.surface = std::move(mergedSurf);
+  const QString keptId = merged.id;
+
+  layers[aIdx - 1] = std::move(merged);
+  layers.erase(layers.begin() + static_cast<std::ptrdiff_t>(aIdx));
+
+  next.selection.selectedLayerIds = {keptId};
+  next.selection.selectedGroupId.clear();
+  next.selection.anchorLayerId = keptId;
+
+  commitState(std::move(next), QStringLiteral("向下合并图层"));
+  return true;
+}
+
+bool PaintingDocumentModel::mergeVisibleLayers() {
+  if (!canMergeVisible()) {
+    return false;
+  }
+  PaintingDocumentSnapshot next = present_;
+  flattenFloatingIntoSnapshot(next);
+  const QSize canvasSize = documentCanvasDisplaySize();
+  if (canvasSize.isEmpty()) {
+    return false;
+  }
+
+  QPoint offset;
+  const PaintingLayerRecord* ref = activeLayer();
+  auto mergedSurf = compositor::buildCompositeDisplaySurface(next, ref, canvasSize, offset);
+  if (!mergedSurf || !mergedSurf->isValid()) {
+    return false;
+  }
+
+  // Determine target group & name
+  std::size_t targetGroupIdx = 0;
+  if (ref) {
+    const std::size_t found = findGroupIndexForLayer(next, ref->id);
+    if (found < next.groups.size()) {
+      targetGroupIdx = found;
+    }
+  }
+  const auto existingNames = collectLayerNames(next);
+
+  // Remove all currently visible layers (keep hidden layers untouched, matching Photoshop Ctrl+Shift+E!)
+  for (auto& g : next.groups) {
+    if (!g.visible) {
+      continue;
+    }
+    std::vector<PaintingLayerRecord> kept;
+    for (auto& l : g.layers) {
+      if (!l.visible) {
+        kept.push_back(std::move(l));
+      }
+    }
+    g.layers = std::move(kept);
+  }
+
+  PaintingLayerRecord merged;
+  merged.id = generateUuid();
+  merged.groupId = next.groups[targetGroupIdx].id;
+  merged.kind = PaintingLayerKind::Image;
+  merged.name = makeSequentialName(QStringLiteral("合并图层"), existingNames);
+  merged.width = (ref && ref->width > 0) ? ref->width : canvasSize.width();
+  merged.height = (ref && ref->height > 0) ? ref->height : canvasSize.height();
+  merged.canvasDisplayWidth = canvasSize.width();
+  merged.canvasDisplayHeight = canvasSize.height();
+  merged.offsetX = offset.x();
+  merged.offsetY = offset.y();
+  merged.visible = true;
+  merged.opacity = 100;
+  merged.blendMode = LayerBlendMode::Normal;
+  merged.surface = std::move(mergedSurf);
+  const QString mergedId = merged.id;
+
+  next.groups[targetGroupIdx].visible = true;
+  next.groups[targetGroupIdx].opacity = 100;
+  next.groups[targetGroupIdx].blendMode = LayerBlendMode::PassThrough;
+  next.groups[targetGroupIdx].layers.push_back(std::move(merged));
+
+  next.selection.selectedLayerIds = {mergedId};
+  next.selection.selectedGroupId.clear();
+  next.selection.anchorLayerId = mergedId;
+
+  commitState(std::move(next), QStringLiteral("合并可见图层"));
+  return true;
+}
+
+bool PaintingDocumentModel::stampVisibleLayers() {
+  if (!canMergeVisible()) {
+    return false;
+  }
+  PaintingDocumentSnapshot next = present_;
+  flattenFloatingIntoSnapshot(next);
+  const QSize canvasSize = documentCanvasDisplaySize();
+  if (canvasSize.isEmpty()) {
+    return false;
+  }
+
+  QPoint offset;
+  const PaintingLayerRecord* ref = activeLayer();
+  auto stampedSurf = compositor::buildCompositeDisplaySurface(next, ref, canvasSize, offset);
+  if (!stampedSurf || !stampedSurf->isValid()) {
+    return false;
+  }
+
+  std::size_t targetGroupIdx = next.groups.size() - 1;
+  std::size_t insertIdx = next.groups[targetGroupIdx].layers.size();
+  if (ref) {
+    const std::size_t gIdx = findGroupIndexForLayer(next, ref->id);
+    if (gIdx < next.groups.size()) {
+      targetGroupIdx = gIdx;
+      const auto& layers = next.groups[gIdx].layers;
+      insertIdx = layers.size();
+      for (std::size_t i = 0; i < layers.size(); ++i) {
+        if (layers[i].id == ref->id) {
+          insertIdx = i + 1;
+          break;
+        }
+      }
+    }
+  }
+
+  const auto existingNames = collectLayerNames(next);
+  PaintingLayerRecord stamped;
+  stamped.id = generateUuid();
+  stamped.groupId = next.groups[targetGroupIdx].id;
+  stamped.kind = PaintingLayerKind::Image;
+  stamped.name = makeSequentialName(QStringLiteral("盖印图层"), existingNames);
+  stamped.width = (ref && ref->width > 0) ? ref->width : canvasSize.width();
+  stamped.height = (ref && ref->height > 0) ? ref->height : canvasSize.height();
+  stamped.canvasDisplayWidth = canvasSize.width();
+  stamped.canvasDisplayHeight = canvasSize.height();
+  stamped.offsetX = offset.x();
+  stamped.offsetY = offset.y();
+  stamped.visible = true;
+  stamped.opacity = 100;
+  stamped.blendMode = LayerBlendMode::Normal;
+  stamped.surface = std::move(stampedSurf);
+  const QString stampedId = stamped.id;
+
+  auto& destLayers = next.groups[targetGroupIdx].layers;
+  insertIdx = std::min(insertIdx, destLayers.size());
+  destLayers.insert(destLayers.begin() + static_cast<std::ptrdiff_t>(insertIdx), std::move(stamped));
+
+  next.selection.selectedLayerIds = {stampedId};
+  next.selection.selectedGroupId.clear();
+  next.selection.anchorLayerId = stampedId;
+
+  commitState(std::move(next), QStringLiteral("盖印可见图层"));
+  return true;
+}
+
+bool PaintingDocumentModel::flattenImage() {
+  if (!canMergeVisible()) {
+    return false;
+  }
+  PaintingDocumentSnapshot next = present_;
+  flattenFloatingIntoSnapshot(next);
+  const QSize canvasSize = documentCanvasDisplaySize();
+  if (canvasSize.isEmpty()) {
+    return false;
+  }
+
+  QPoint offset;
+  const PaintingLayerRecord* ref = activeLayer();
+  auto flatSurf = compositor::buildCompositeDisplaySurface(next, ref, canvasSize, offset);
+  if (!flatSurf || !flatSurf->isValid()) {
+    return false;
+  }
+
+  PaintingLayerRecord base;
+  base.id = generateUuid();
+  base.groupId = kDefaultGroupId;
+  base.kind = PaintingLayerKind::Image;
+  base.name = QStringLiteral("背景");
+  base.width = (ref && ref->width > 0) ? ref->width : canvasSize.width();
+  base.height = (ref && ref->height > 0) ? ref->height : canvasSize.height();
+  base.canvasDisplayWidth = canvasSize.width();
+  base.canvasDisplayHeight = canvasSize.height();
+  base.offsetX = offset.x();
+  base.offsetY = offset.y();
+  base.visible = true;
+  base.opacity = 100;
+  base.blendMode = LayerBlendMode::Normal;
+  base.surface = std::move(flatSurf);
+  const QString baseId = base.id;
+
+  PaintingGroupRecord rootGroup;
+  rootGroup.id = kDefaultGroupId;
+  rootGroup.label = QStringLiteral("组 1");
+  rootGroup.layers.push_back(std::move(base));
+
+  next.groups.clear();
+  next.groups.push_back(std::move(rootGroup));
+  next.selection.selectedLayerIds = {baseId};
+  next.selection.selectedGroupId.clear();
+  next.selection.anchorLayerId = baseId;
+  next.selectionMask.reset();
+
+  commitState(std::move(next), QStringLiteral("拼合图像"));
+  return true;
 }
 
 }  // namespace xuandu

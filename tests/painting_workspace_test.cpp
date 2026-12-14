@@ -1,10 +1,14 @@
 #include <QAbstractButton>
+#include <QAction>
 #include <QApplication>
 #include <QComboBox>
+#include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QEnterEvent>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileDialog>
 #include <QFrame>
 #include <QImage>
 #include <QJsonArray>
@@ -13,6 +17,7 @@
 #include <QLabel>
 #include <QLayout>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMenuBar>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -20,6 +25,7 @@
 #include <QPixmap>
 #include <QPushButton>
 #include <QScrollBar>
+#include <QStandardPaths>
 #include <QString>
 #include <QTemporaryDir>
 #include <QThreadPool>
@@ -50,6 +56,33 @@
 namespace {
 using xuandu_test::makeSyntheticScrollImage;
 using xuandu_test::writeTestTiffRgb8;
+
+// Drive the modal picker from its nested event loop. An empty path simulates Cancel.
+void clickProjectButtonWithPath(
+    QPushButton* button, const QString& expectedDirectory, const QString& path = {}) {
+  QTimer::singleShot(0, button, [expectedDirectory, path]() {
+    auto* dialog = qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
+    CHECK(dialog && dialog->acceptMode() == QFileDialog::AcceptSave);
+    if (!dialog) {
+      return;
+    }
+    CHECK(dialog->directory().absolutePath() == QDir(expectedDirectory).absolutePath());
+    if (path.isEmpty()) {
+      dialog->reject();
+      return;
+    }
+    dialog->setFocus();
+    dialog->selectFile(path);
+    const bool selected = dialog->selectedFiles() == QStringList{path};
+    CHECK(selected);
+    if (selected) {
+      static_cast<QDialog*>(dialog)->accept();
+    } else {
+      dialog->reject();
+    }
+  });
+  button->click();
+}
 
 void testPaintingWorkspaceUiAndImport(
     const QString& loadedScreenshot,
@@ -149,12 +182,16 @@ void testPaintingWorkspaceUiAndImport(
   }
 
   if (tiles.size() == 2 && canvas) {
+    // True PS multi-layer compositing: top layer (tiles[1]) covers bottom layer (tiles[0]) until hidden!
+    const QString topLayerId = workspace.document().groups()[0].layers[1].id;
     tiles[0]->click();
     CHECK(canvas->surface() != nullptr);
     if (canvas->surface()) {
       CHECK(canvas->surface()->originalWidth() == 1400);
       CHECK(canvas->surface()->originalHeight() == 900);
     }
+    // Hide top layer so subsequent single-layer Clone Stamp / Lasso tests see song_painting.png directly
+    workspace.setLayerVisible(topLayerId, false);
   }
 
   if (!loadedScreenshot.isEmpty()) {
@@ -357,8 +394,12 @@ void testPaintingWorkspaceUiAndImport(
   workspace.layerViaCopy();
   CHECK(workspace.layerCount() == layersBeforeCopy + 1);
   CHECK(!workspace.document().hasPixelSelection());
-  CHECK(canvas->surface()->fullImage().pixelColor(1106, 639).alpha() == 255);  // seal pixel copied
-  CHECK(canvas->surface()->fullImage().pixelColor(40, 40).alpha() == 0);       // outside transparent
+  const auto* copiedLayer = workspace.document().activeLayer();
+  CHECK(copiedLayer != nullptr && copiedLayer->surface != nullptr);
+  CHECK(copiedLayer->surface->fullImage().pixelColor(1106, 639).alpha() == 255);  // seal pixel copied
+  CHECK(copiedLayer->surface->fullImage().pixelColor(40, 40).alpha() == 0);       // outside transparent on new layer
+  // Meanwhile the PS composite viewport still displays the underlying painting at (40, 40)!
+  CHECK(canvas->surface()->fullImage().pixelColor(40, 40).alpha() == 255);
   workspace.undo();
   CHECK(workspace.layerCount() == layersBeforeCopy);
   CHECK(workspace.document().hasPixelSelection());
@@ -495,8 +536,11 @@ void testPaintingWorkspaceUiAndImport(
   const int layersBeforeCr = workspace.layerCount();
   workspace.layerViaCopy();
   CHECK(workspace.layerCount() == layersBeforeCr + 1);
-  CHECK(canvas->surface()->fullImage().pixelColor(1106, 639).alpha() == 255);
-  CHECK(canvas->surface()->fullImage().pixelColor(40, 40).alpha() == 0);
+  const auto* crLayer = workspace.document().activeLayer();
+  CHECK(crLayer != nullptr && crLayer->surface != nullptr);
+  CHECK(crLayer->surface->fullImage().pixelColor(1106, 639).alpha() == 255);
+  CHECK(crLayer->surface->fullImage().pixelColor(40, 40).alpha() == 0);
+  CHECK(canvas->surface()->fullImage().pixelColor(40, 40).alpha() == 255);
   workspace.undo();  // Undo Layer via Copy
   workspace.undo();  // Undo Color Range selection
   CHECK(workspace.layerCount() == layersBeforeCr);
@@ -626,7 +670,11 @@ void testPaintingWorkspaceUiAndImport(
   // Test Photoshop UI buttons: 新建图层 (inherits 1400x900), 复制图层, 新建组
   toolButtons[0]->click();  // 新建图层
   CHECK(workspace.layerCount() == 3);
-  CHECK(canvas->surface() == nullptr);
+  CHECK(workspace.document().activeLayer() != nullptr);
+  CHECK(workspace.document().activeLayer()->kind == PaintingLayerKind::Blank);
+  CHECK(workspace.document().activeLayer()->surface == nullptr);
+  // In PS multi-layer compositing, a blank top layer reveals the visible painting underneath!
+  CHECK(canvas->surface() != nullptr);
   CHECK(canvas->canvasWidth() == 1400 && canvas->canvasHeight() == 900);
 
   toolButtons[1]->click();  // 复制图层
@@ -872,6 +920,9 @@ void testPaintingWorkspaceUiAndImport(
     CHECK(mountedWorkspace->isSelectionTransformActive());
     mountedWorkspace->cancelSelectionTransform();
     CHECK(!mountedWorkspace->isSelectionTransformActive());
+    // Save the modified document before navigating back to avoid a modal save prompt.
+    CHECK(mountedWorkspace->saveProjectToFile(
+        tempDir.filePath(QStringLiteral("返回前保存.yunhua")), true));
     auto* mountedBack =
         mountedWorkspace->findChild<QPushButton*>(QStringLiteral("paintingBackButton"));
     CHECK(mountedBack != nullptr);
@@ -1214,6 +1265,7 @@ void testAiRestorationClientAndUi() {
     baseImg.fill(QColor(200, 180, 140, 255));
     auto surf1 = ImageSurface::fromDecodedImage(baseImg, 1200, 900, false, QStringLiteral("png"), 0);
     canvas->setSurface(surf1, false);
+    canvas->zoomToActualPixels();  // Start at 100% regardless of the test screen's fit scale.
     canvas->zoomByFactor(2.5);
     const ViewportCamera zoomedCam = canvas->camera();
     CHECK(zoomedCam.scale > 1.0 && !zoomedCam.isFitted);
@@ -1332,11 +1384,384 @@ void testManualColorCalibrationUi() {
   auto* infoDlg = ws.findChild<QDialog*>(QStringLiteral("colorCalibrationInfoDialog"));
   CHECK(infoDlg != nullptr && infoDlg->isVisible());
   infoDlg->close();
+  // Verify MainWindow File & Layer menus + PaintingTools Save/SaveAs/OpenImage buttons + .yunhua E2E
+  MainWindow mw;
+  mw.openWorkspace(WorkspaceId::PaintingRestoration);
+  QCoreApplication::processEvents();
+  CHECK(mw.findChild<QMenu*>(QStringLiteral("menuLayer")) != nullptr);
+  CHECK(mw.findChild<QAction*>(QStringLiteral("menuFileOpenProjectAction")) != nullptr);
+  CHECK(mw.findChild<QAction*>(QStringLiteral("menuFileOpenImageAction")) != nullptr);
+  CHECK(mw.findChild<QAction*>(QStringLiteral("menuFileSaveProjectAction")) != nullptr);
+  CHECK(mw.findChild<QAction*>(QStringLiteral("menuFileSaveProjectAsAction")) != nullptr);
+  CHECK(mw.findChild<QAction*>(QStringLiteral("menuFileExportImageAction")) != nullptr);
+
+  auto* openBtn = ws.findChild<QPushButton*>(QStringLiteral("paintingOpenButton"));
+  auto* saveBtn = ws.findChild<QPushButton*>(QStringLiteral("paintingSaveProjectButton"));
+  auto* saveAsBtn = ws.findChild<QPushButton*>(QStringLiteral("paintingSaveAsProjectButton"));
+  CHECK(openBtn != nullptr && openBtn->text() == QStringLiteral("打开图片"));
+  CHECK(saveBtn != nullptr && saveBtn->text() == QStringLiteral("保存项目"));
+  CHECK(saveAsBtn != nullptr && saveAsBtn->text() == QStringLiteral("另存为"));
+
+  const QString projFile = tmpDir.filePath(QStringLiteral("修复原稿.yunhua"));
+  const QString copyFile = tmpDir.filePath(QStringLiteral("修复副本.yunhua"));
+  if (!saveBtn || !saveAsBtn) {
+    return;
+  }
+  const QString desktop = QStandardPaths::writableLocation(QStandardPaths::DesktopLocation);
+  const QString firstDirectory =
+      !desktop.isEmpty() && QDir(desktop).exists() ? desktop : QDir::homePath();
+  clickProjectButtonWithPath(saveBtn, firstDirectory, projFile);
+  CHECK(ws.waitForBackgroundSave());
+  CHECK(ws.currentProjectPath() == projFile && !ws.isProjectDirty());
+  ws.createNewLayer();
+  clickProjectButtonWithPath(saveAsBtn, tmpDir.path());
+  CHECK(ws.waitForBackgroundSave());
+  CHECK(ws.currentProjectPath() == projFile && ws.isProjectDirty());
+  clickProjectButtonWithPath(saveAsBtn, tmpDir.path(), copyFile);
+  CHECK(ws.waitForBackgroundSave());
+  CHECK(ws.currentProjectPath() == copyFile && !ws.isProjectDirty());
+  if (ws.currentProjectPath() != copyFile) {
+    return;
+  }
+  ws.createNewLayer();
+  // Trigger non-blocking background save and immediately continue editing while it saves!
+  saveBtn->click();
+  ws.createNewLayer();
+  CHECK(ws.waitForBackgroundSave());
+  // Because an edit occurred AFTER the background save snapshot was taken, dirty must remain true!
+  CHECK(ws.isProjectDirty());
+  saveBtn->click();
+  CHECK(ws.waitForBackgroundSave());
+  CHECK(!ws.isProjectDirty());
+  CHECK(ws.currentProjectPath() == copyFile);
+  CHECK(ws.openProjectFile(copyFile, false));
+  CHECK(ws.layerCount() == 4 && !ws.isProjectDirty());
+  CHECK(ws.openProjectFile(projFile, false));
+  CHECK(ws.layerCount() == 1 && !ws.isProjectDirty());
+
+  const QString pngExport = tmpDir.filePath(QStringLiteral("ui_export.png"));
+  CHECK(ws.exportImageToFile(pngExport, ExportImageFormat::Png));
+  CHECK(QImage(pngExport).size() == QSize(640, 480));
+}
+
+void testHoverSpacePanWithoutCanvasFocus() {
+  using namespace xuandu;
+
+  QTemporaryDir tmpDir;
+  CHECK(tmpDir.isValid());
+  const QString imgPath = tmpDir.filePath(QStringLiteral("pan_focus_test.png"));
+  CHECK(makeSyntheticScrollImage(1600, 1000, false).save(imgPath, "PNG"));
+
+  PaintingWorkspace ws;
+  ws.resize(1280, 800);
+  ws.show();
+  ws.activateWindow();
+  QApplication::processEvents();
+  ws.importFiles({imgPath});
+  const auto importDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (ws.isImporting() && std::chrono::steady_clock::now() < importDeadline) {
+    QApplication::processEvents();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  CHECK(!ws.isImporting() && ws.layerCount() == 1);
+  QApplication::processEvents();
+
+  auto* canvas = ws.findChild<PaintingCanvas*>(QStringLiteral("paintingViewport"));
+  CHECK(canvas != nullptr);
+  if (!canvas) {
+    return;
+  }
+
+  canvas->zoomToActualPixels();
+  QApplication::processEvents();
+
+  // Focus a non-text button in the workspace (simulating clicking another control)
+  auto* otherBtn = new QPushButton(QStringLiteral("测试按钮"), &ws);
+  otherBtn->setGeometry(10, 10, 80, 28);
+  otherBtn->show();
+  int otherBtnClicks = 0;
+  QObject::connect(otherBtn, &QPushButton::clicked, [&]() { ++otherBtnClicks; });
+  otherBtn->setFocus();
+  QApplication::processEvents();
+  CHECK(ws.focusWidget() == otherBtn);
+  CHECK(!canvas->hasFocus());
+
+  // 1. Hover mouse over canvas WITHOUT clicking it, then hold Space and drag to pan!
+  const QPointF center(canvas->width() * 0.5, canvas->height() * 0.5);
+  {
+    QEnterEvent enterEvt(center, center, canvas->mapToGlobal(center));
+    QApplication::sendEvent(canvas, &enterEvt);
+    QMouseEvent moveEvt(
+        QEvent::MouseMove,
+        center,
+        canvas->mapToGlobal(center),
+        Qt::NoButton,
+        Qt::NoButton,
+        Qt::NoModifier);
+    QApplication::sendEvent(canvas, &moveEvt);
+  }
+
+  // Send Space press + auto-repeat to the currently focused button
+  {
+    QKeyEvent spaceDown(QEvent::KeyPress, Qt::Key_Space, Qt::NoModifier, QStringLiteral(" "));
+    QApplication::sendEvent(otherBtn, &spaceDown);
+    CHECK(spaceDown.isAccepted());
+
+    QKeyEvent spaceRepeat(
+        QEvent::KeyPress, Qt::Key_Space, Qt::NoModifier, QStringLiteral(" "), true);
+    QApplication::sendEvent(otherBtn, &spaceRepeat);
+    CHECK(spaceRepeat.isAccepted());
+  }
+  CHECK(otherBtnClicks == 0);
+  CHECK(canvas->cursor().shape() == Qt::OpenHandCursor);
+
+  const double panXBefore = canvas->camera().panX;
+  const double panYBefore = canvas->camera().panY;
+  const QPointF dragEnd = center + QPointF(80.0, 50.0);
+  {
+    QMouseEvent pressEvt(
+        QEvent::MouseButtonPress,
+        center,
+        canvas->mapToGlobal(center),
+        Qt::LeftButton,
+        Qt::LeftButton,
+        Qt::NoModifier);
+    QMouseEvent dragEvt(
+        QEvent::MouseMove,
+        dragEnd,
+        canvas->mapToGlobal(dragEnd),
+        Qt::NoButton,
+        Qt::LeftButton,
+        Qt::NoModifier);
+    QMouseEvent relEvt(
+        QEvent::MouseButtonRelease,
+        dragEnd,
+        canvas->mapToGlobal(dragEnd),
+        Qt::LeftButton,
+        Qt::NoButton,
+        Qt::NoModifier);
+    QApplication::sendEvent(canvas, &pressEvt);
+    CHECK(canvas->cursor().shape() == Qt::ClosedHandCursor);
+    QApplication::sendEvent(canvas, &dragEvt);
+    QApplication::sendEvent(canvas, &relEvt);
+  }
+  CHECK(std::abs((canvas->camera().panX - panXBefore) - 80.0) < 1.0);
+  CHECK(std::abs((canvas->camera().panY - panYBefore) - 50.0) < 1.0);
+
+  // Release Space cleanly restores non-hand cursor even if delivered to the non-canvas focus widget
+  {
+    QKeyEvent spaceUp(QEvent::KeyRelease, Qt::Key_Space, Qt::NoModifier, QStringLiteral(" "));
+    QApplication::sendEvent(otherBtn, &spaceUp);
+    CHECK(spaceUp.isAccepted());
+  }
+  CHECK(canvas->cursor().shape() != Qt::OpenHandCursor);
+  CHECK(canvas->cursor().shape() != Qt::ClosedHandCursor);
+  CHECK(otherBtnClicks == 0);
+
+  // 2. When a QLineEdit has focus, Space MUST NOT be hijacked (user can still type spaces!)
+  auto* textEdit = new QLineEdit(&ws);
+  textEdit->setGeometry(100, 10, 120, 28);
+  textEdit->show();
+  textEdit->setFocus();
+  QApplication::processEvents();
+  CHECK(ws.focusWidget() == textEdit);
+  {
+    QKeyEvent spaceDown(QEvent::KeyPress, Qt::Key_Space, Qt::NoModifier, QStringLiteral(" "));
+    QApplication::sendEvent(textEdit, &spaceDown);
+    QKeyEvent spaceUp(QEvent::KeyRelease, Qt::Key_Space, Qt::NoModifier, QStringLiteral(" "));
+    QApplication::sendEvent(textEdit, &spaceUp);
+  }
+  CHECK(textEdit->text() == QStringLiteral(" "));
+  CHECK(canvas->cursor().shape() != Qt::OpenHandCursor);
+
+  // 3. When cursor leaves the canvas and button has focus, Space activates the button normally
+  {
+    QEvent leaveEvt(QEvent::Leave);
+    QApplication::sendEvent(canvas, &leaveEvt);
+  }
+  otherBtn->setFocus();
+  QApplication::processEvents();
+  {
+    QKeyEvent spaceDown(QEvent::KeyPress, Qt::Key_Space, Qt::NoModifier, QStringLiteral(" "));
+    QApplication::sendEvent(otherBtn, &spaceDown);
+    QKeyEvent spaceUp(QEvent::KeyRelease, Qt::Key_Space, Qt::NoModifier, QStringLiteral(" "));
+    QApplication::sendEvent(otherBtn, &spaceUp);
+  }
+  CHECK(otherBtnClicks == 1);
+}
+
+void testMultiLayerMoveLivePreviewIsolation() {
+  using namespace xuandu;
+
+  // Reproduces the exact user report:
+  // Open an original image (Layer 1), create a new layer from a selection (Layer 2),
+  // switch to Move Tool and drag Layer 2 -> during the drag, Layer 1 MUST remain 100% stationary
+  // while ONLY Layer 2 moves smoothly, and releasing commits Layer 2's new offset cleanly.
+  QTemporaryDir tmpDir;
+  CHECK(tmpDir.isValid());
+
+  QImage baseImg(400, 300, QImage::Format_ARGB32_Premultiplied);
+  baseImg.fill(QColor(210, 30, 30, 255));  // Bright red Layer 1 background
+  {
+    QPainter p(&baseImg);
+    p.fillRect(40, 40, 80, 80, QColor(30, 200, 50, 255));  // Bright green square at (40..120, 40..120)
+  }
+  const QString imgPath = tmpDir.filePath(QStringLiteral("move_isolation_base.png"));
+  CHECK(baseImg.save(imgPath, "PNG"));
+
+  PaintingWorkspace ws;
+  ws.resize(1280, 800);
+  ws.show();
+  ws.activateWindow();
+  QApplication::processEvents();
+  ws.importFiles({imgPath});
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (ws.isImporting() && std::chrono::steady_clock::now() < deadline) {
+    QApplication::processEvents();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  CHECK(!ws.isImporting() && ws.layerCount() == 1);
+  const QString baseLayerId = ws.document().activeLayer()->id;
+
+  auto* canvas = ws.findChild<PaintingCanvas*>(QStringLiteral("paintingViewport"));
+  CHECK(canvas != nullptr);
+  if (!canvas) {
+    return;
+  }
+
+  // Select the green square (40,40,80,80) and copy it to a new layer via Layer Via Copy (Ctrl+J)
+  QImage maskImg(400, 300, QImage::Format_Grayscale8);
+  maskImg.fill(0);
+  for (int y = 40; y < 120; ++y) {
+    std::memset(maskImg.scanLine(y) + 40, 255, 80);
+  }
+  ws.setActiveTool(PaintingActiveTool::Lasso);
+  // Use workspace's layer-via-copy path by selecting the region via polygon completion on canvas
+  {
+    const std::vector<QPointF> rectPoly = {
+        {40.0, 40.0}, {120.0, 40.0}, {120.0, 120.0}, {40.0, 120.0}};
+    QMetaObject::invokeMethod(
+        canvas,
+        "lassoPolygonCompleted",
+        Qt::DirectConnection,
+        Q_ARG(std::vector<QPointF>, rectPoly),
+        Q_ARG(xuandu::LassoSelectionMode, LassoSelectionMode::Replace));
+  }
+  CHECK(ws.document().hasPixelSelection());
+  ws.layerViaCut();  // Cut green square out of Layer 1 onto a new Layer 2!
+  QApplication::processEvents();
+  CHECK(ws.layerCount() == 2);
+  const QString newLayerId = ws.document().activeLayer()->id;
+  CHECK(newLayerId != baseLayerId);
+  const QPoint origNewOffset(
+      ws.document().findLayerById(newLayerId)->offsetX,
+      ws.document().findLayerById(newLayerId)->offsetY);
+
+  canvas->zoomToActualPixels();
+  ws.setActiveTool(PaintingActiveTool::Move);
+  QApplication::processEvents();
+
+  const ArtboardRect ab = computeArtboardRect(
+      canvas->camera(), canvas->width(), canvas->height(), 400.0, 300.0, 1.0);
+  auto imgToVp = [&](double ix, double iy) -> QPointF {
+    return {ab.x + ix * (ab.width / 400.0), ab.y + iy * (ab.height / 300.0)};
+  };
+
+  // Start dragging Layer 2 by (+140, +60) WITHOUT releasing the mouse yet!
+  const QPointF startVp = imgToVp(80.0, 80.0);
+  const QPointF dragVp = imgToVp(220.0, 140.0);
+  {
+    QMouseEvent pressEvt(
+        QEvent::MouseButtonPress,
+        startVp,
+        canvas->mapToGlobal(startVp),
+        Qt::LeftButton,
+        Qt::LeftButton,
+        Qt::NoModifier);
+    QMouseEvent moveEvt(
+        QEvent::MouseMove,
+        dragVp,
+        canvas->mapToGlobal(dragVp),
+        Qt::NoButton,
+        Qt::LeftButton,
+        Qt::NoModifier);
+    QApplication::sendEvent(canvas, &pressEvt);
+    QApplication::sendEvent(canvas, &moveEvt);
+    QApplication::processEvents();
+  }
+
+  // Inspect live pixels MID-DRAG (only meaningful in CPU/offscreen grab when QPainter draws canvas;
+  // in GPU mode, grab() composites both QOpenGLWidget and CursorOverlayWidget on desktop).
+  if (!canvas->isUsingGpuBackend()) {
+    const QImage midDrag = canvas->grab().toImage();
+    // 1. Far-left pixel (10, 10) of Layer 1 MUST remain bright red (Layer 1 did NOT move!)
+    const QPoint ptL1 = imgToVp(10.0, 10.0).toPoint();
+    const QColor cL1 = midDrag.pixelColor(ptL1);
+    CHECK(cL1.red() > 170 && cL1.green() < 70 && cL1.blue() < 70);
+
+    // 2. Dragged destination (220, 140) MUST show Layer 2's bright green pixels!
+    const QPoint ptDest = imgToVp(220.0, 140.0).toPoint();
+    const QColor cDest = midDrag.pixelColor(ptDest);
+    CHECK(cDest.green() > 160 && cDest.red() < 70);
+
+    // 3. Old Layer 2 spot (80, 80) MUST NOT ghost green (cut hole in Layer 1 shows checkerboard!)
+    const QPoint ptOld = imgToVp(80.0, 80.0).toPoint();
+    const QColor cOld = midDrag.pixelColor(ptOld);
+    CHECK(cOld.green() < 90);
+  }
+
+  // Release mouse -> Layer 2 commits offset (+140, +60), Layer 1 stays at (0, 0)!
+  {
+    QMouseEvent relEvt(
+        QEvent::MouseButtonRelease,
+        dragVp,
+        canvas->mapToGlobal(dragVp),
+        Qt::LeftButton,
+        Qt::NoButton,
+        Qt::NoModifier);
+    QApplication::sendEvent(canvas, &relEvt);
+    QApplication::processEvents();
+  }
+  const auto* baseAfter = ws.document().findLayerById(baseLayerId);
+  const auto* newAfter = ws.document().findLayerById(newLayerId);
+  CHECK(baseAfter != nullptr && baseAfter->offsetX == 0 && baseAfter->offsetY == 0);
+  CHECK(newAfter != nullptr && std::abs((newAfter->offsetX - origNewOffset.x()) - 140) <= 2);
+  CHECK(newAfter != nullptr && std::abs((newAfter->offsetY - origNewOffset.y()) - 60) <= 2);
+
+  // Also verify Esc mid-drag cancels cleanly and restores Layer 2 without moving Layer 1
+  const int committedX = newAfter->offsetX;
+  const int committedY = newAfter->offsetY;
+  {
+    QMouseEvent pressEvt(
+        QEvent::MouseButtonPress,
+        dragVp,
+        canvas->mapToGlobal(dragVp),
+        Qt::LeftButton,
+        Qt::LeftButton,
+        Qt::NoModifier);
+    const QPointF drag2Vp = imgToVp(280.0, 180.0);
+    QMouseEvent moveEvt(
+        QEvent::MouseMove,
+        drag2Vp,
+        canvas->mapToGlobal(drag2Vp),
+        Qt::NoButton,
+        Qt::LeftButton,
+        Qt::NoModifier);
+    QKeyEvent escEvt(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+    QApplication::sendEvent(canvas, &pressEvt);
+    QApplication::sendEvent(canvas, &moveEvt);
+    QApplication::sendEvent(canvas, &escEvt);
+    QApplication::processEvents();
+  }
+  CHECK(ws.document().findLayerById(newLayerId)->offsetX == committedX);
+  CHECK(ws.document().findLayerById(newLayerId)->offsetY == committedY);
 }
 
 }  // namespace
 
 int main(int argc, char* argv[]) {
+  // Keep save dialogs controllable by the test event loop on every platform.
+  QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
   QApplication app(argc, argv);
   xuandu::applyDarkTheme(app);
   QString loadedScreenshot, alphaScreenshot, cloneScreenshot;
@@ -1350,6 +1775,8 @@ int main(int argc, char* argv[]) {
   testTiledCanvasAndProgressRunnerUi();
   testAiRestorationClientAndUi();
   testManualColorCalibrationUi();
+  testHoverSpacePanWithoutCanvasFocus();
+  testMultiLayerMoveLivePreviewIsolation();
   if (xuandu_test::gFailures > 0) {
     std::cerr << xuandu_test::gFailures << " UI check(s) failed.\n";
     return EXIT_FAILURE;

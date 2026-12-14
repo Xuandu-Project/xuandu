@@ -17,6 +17,7 @@
 #include "core/imaging/ImageSurface.h"
 #include "core/imaging/ImagingTypes.h"
 #include "core/imaging/SelectionMask.h"
+#include "pages/painting-restoration/PaintingDocumentModel.h"
 #include "pages/painting-restoration/ViewportCamera.h"
 #include "render/CanvasOverlayRenderer.h"
 
@@ -59,10 +60,18 @@ class ICanvasToolHost {
   virtual std::shared_ptr<const ImageSurface> surface() const = 0;
   virtual std::shared_ptr<const SelectionMask> selectionMask() const = 0;
   virtual QPoint layerOffset() const = 0;
+  virtual QPoint activeRenderLayerOffset() const = 0;
   virtual const QImage& committedFloatingImage() const = 0;
   virtual const QRect& committedFloatingRectImg() const = 0;
   virtual const QImage& cloneSourceImage() const = 0;
   virtual const QImage& underlayImage() const = 0;
+  virtual MoveDragVisualLayers prepareMoveDragLayers() const = 0;
+  virtual void setMovePreviewBaseSurface(
+      std::shared_ptr<const ImageSurface> baseSurface,
+      const QPoint& baseOffset) = 0;
+  virtual void clearMovePreviewBaseSurface(bool restoreNow) = 0;
+  virtual bool hasMovePreviewBaseSurface() const = 0;
+  virtual QImage applyDisplayColorLuts(const QImage& image) const = 0;
 
   virtual bool altHeld() const = 0;
   virtual bool shiftHeld() const = 0;

@@ -64,6 +64,9 @@ struct CanvasOverlayState {
   QPointF moveDragOffsetImg;
   QRect moveFloatingRectImg;
   QImage moveFloatingImage;
+  double moveFloatingOpacity = 1.0;
+  QRect moveAboveRectImg;
+  QImage moveAboveImage;
 
   // Photoshop Transform Selection (Free Transform / Distort) overlay state
   bool selTransformActive = false;

@@ -22,6 +22,7 @@
       "name": "debug",
       "displayName": "Windows MSVC Debug (Qt 6.8.3)",
       "inherits": "base",
+      "binaryDir": "$penv{LOCALAPPDATA}/Xuandu/build/${sourceDirName}/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug"
       }

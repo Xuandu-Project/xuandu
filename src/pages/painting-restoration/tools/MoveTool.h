@@ -37,11 +37,15 @@ class MoveTool final : public ICanvasTool {
   QRect contentBoundsImg_;
   bool dragging_ = false;
   bool duplicateDrag_ = false;
+  bool liveShiftBase_ = false;
   bool usedGpuCutPatch_ = false;
   QPointF pressImg_;
   QPointF dragOffsetImg_;
   QRect floatingRectImg_;
   QImage floatingImage_;
+  double floatingOpacity_ = 1.0;
+  QRect aboveRectImg_;
+  QImage aboveImage_;
   QRect cutBaseRectImg_;
   QImage cutBasePatch_;
 };

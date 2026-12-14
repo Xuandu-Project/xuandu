@@ -13,10 +13,10 @@
 #include <list>
 #include <memory>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "core/imaging/ColorManagement.h"
+#include "core/io/YunhuaTileStore.h"
 
 namespace xuandu {
 
@@ -90,6 +90,18 @@ class TiledImagePyramid : public std::enable_shared_from_this<TiledImagePyramid>
       QString sourceLabel = {},
       std::int64_t fileSizeBytes = 0);
 
+  // Opens an out-of-core pyramid directly backed by a .yunhua v2 random-access tile store
+  // (zero temporary extraction, zero full-image overview scan, instant open).
+  static std::shared_ptr<TiledImagePyramid> openYunhuaTiles(
+      std::shared_ptr<const YunhuaTileStoreReader> storeReader,
+      std::unordered_map<std::uint64_t, YunhuaChunkRef> tileMap,
+      int width,
+      int height,
+      int overviewLevel,
+      QImage overviewImage,
+      QString sourceLabel = {},
+      std::int64_t fileSizeBytes = 0);
+
   std::uint64_t pyramidId() const { return pyramidId_; }
   int width() const { return width_; }
   int height() const { return height_; }
@@ -128,6 +140,8 @@ class TiledImagePyramid : public std::enable_shared_from_this<TiledImagePyramid>
   std::uint64_t activeRequestGeneration() const {
     return activeGeneration_.load(std::memory_order_acquire);
   }
+  bool isDerived() const { return static_cast<bool>(customLevel0Producer_); }
+  void attachLifetimeGuard(std::shared_ptr<void> guard) { lifetimeGuard_ = std::move(guard); }
 
  private:
   TiledImagePyramid() = default;
@@ -135,6 +149,11 @@ class TiledImagePyramid : public std::enable_shared_from_this<TiledImagePyramid>
   struct StripCacheEntry {
     int stripIndex = -1;
     QImage stripImage;  // Already ICC-converted ARGB32_Premultiplied strip band
+  };
+
+  struct PendingTileRequest {
+    std::uint64_t generation = 0;
+    std::function<void(const TileKey&)> onReady;
   };
 
   QImage decodeLevel0TileFromDisk(int tx, int ty);
@@ -186,10 +205,12 @@ class TiledImagePyramid : public std::enable_shared_from_this<TiledImagePyramid>
   std::unordered_map<TileKey, std::list<std::pair<TileKey, QImage>>::iterator, TileKeyHash>
       tileIndex_;
 
-  // Deduplication of in-flight async tile requests
+  // Deduplication of in-flight async tile requests (tracks latest generation & callback so
+  // rapid zoom generation bumps never drop an already-queued visible tile's repaint notification)
   mutable QMutex pendingMutex_;
-  std::unordered_set<TileKey, TileKeyHash> pendingTiles_;
+  std::unordered_map<TileKey, PendingTileRequest, TileKeyHash> pendingTiles_;
   std::atomic<std::uint64_t> activeGeneration_{0};
+  std::shared_ptr<void> lifetimeGuard_;
 };
 
 }  // namespace xuandu

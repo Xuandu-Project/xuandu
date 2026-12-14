@@ -19,8 +19,43 @@ namespace {
 
 constexpr int kMinMipEdge = 256;
 std::atomic<std::uint64_t> gNextDirtyTileRevision{1};
+std::atomic<std::uint64_t> gNextSurfaceId{1};
 
 }  // namespace
+
+ImageSurface::ImageSurface()
+    : surfaceId_(gNextSurfaceId.fetch_add(1, std::memory_order_relaxed)) {}
+
+ImageSurface::ImageSurface(const ImageSurface& other)
+    : surfaceId_(gNextSurfaceId.fetch_add(1, std::memory_order_relaxed)),
+      tiledPyramid_(other.tiledPyramid_),
+      dirtyTiles_(other.dirtyTiles_),
+      dirtyTileRevision_(other.dirtyTileRevision_),
+      mipLevels_(other.mipLevels_),
+      thumbnail_(other.thumbnail_),
+      originalWidth_(other.originalWidth_),
+      originalHeight_(other.originalHeight_),
+      isProxy_(other.isProxy_),
+      format_(other.format_),
+      fileSizeBytes_(other.fileSizeBytes_) {}
+
+ImageSurface& ImageSurface::operator=(const ImageSurface& other) {
+  if (this == &other) {
+    return *this;
+  }
+  surfaceId_ = gNextSurfaceId.fetch_add(1, std::memory_order_relaxed);
+  tiledPyramid_ = other.tiledPyramid_;
+  dirtyTiles_ = other.dirtyTiles_;
+  dirtyTileRevision_ = other.dirtyTileRevision_;
+  mipLevels_ = other.mipLevels_;
+  thumbnail_ = other.thumbnail_;
+  originalWidth_ = other.originalWidth_;
+  originalHeight_ = other.originalHeight_;
+  isProxy_ = other.isProxy_;
+  format_ = other.format_;
+  fileSizeBytes_ = other.fileSizeBytes_;
+  return *this;
+}
 
 DisplayDimensions computeDisplayDimensions(int originalWidth, int originalHeight) {
   const int safeW = std::max(1, originalWidth);

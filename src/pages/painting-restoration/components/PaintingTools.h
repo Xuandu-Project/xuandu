@@ -28,6 +28,8 @@ class PaintingTools : public QFrame {
 
  signals:
   void backRequested();
+  void saveProjectRequested();
+  void saveProjectAsRequested();
   void openFileRequested();
   void createLayerRequested();
   void duplicateLayerRequested();
@@ -48,6 +50,8 @@ class PaintingTools : public QFrame {
 
   PaintingActiveTool activeTool_ = PaintingActiveTool::None;
   QPushButton* backButton_ = nullptr;
+  QPushButton* saveProjectButton_ = nullptr;
+  QPushButton* saveAsProjectButton_ = nullptr;
   QPushButton* openButton_ = nullptr;
   QLabel* importErrorLabel_ = nullptr;
   ColorWheel* colorWheel_ = nullptr;

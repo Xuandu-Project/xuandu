@@ -38,7 +38,9 @@ QString formatByteSize(std::int64_t bytes);
 // Shared via std::shared_ptr for O(1) zero-copy layer duplication & Undo/Redo history snapshots.
 class ImageSurface {
  public:
-  ImageSurface() = default;
+  ImageSurface();
+  ImageSurface(const ImageSurface& other);
+  ImageSurface& operator=(const ImageSurface& other);
 
   static std::shared_ptr<const ImageSurface> fromDecodedImage(
       QImage baseImage,
@@ -75,6 +77,7 @@ class ImageSurface {
       const QRect& dirtyRect,
       const QImage& patchedRegion) const;
 
+  std::uint64_t surfaceId() const { return surfaceId_; }
   bool isValid() const {
     return (tiledPyramid_ != nullptr && !mipLevels_.empty() && !mipLevels_.front().isNull()) ||
            (!mipLevels_.empty() && !mipLevels_.front().isNull());
@@ -121,6 +124,7 @@ class ImageSurface {
   const QImage& selectMipLevel(double targetPhysicalWidth, double targetPhysicalHeight) const;
 
  private:
+  std::uint64_t surfaceId_ = 0;
   std::shared_ptr<TiledImagePyramid> tiledPyramid_;
   std::shared_ptr<const DirtyTileMap> dirtyTiles_;
   std::uint64_t dirtyTileRevision_ = 0;

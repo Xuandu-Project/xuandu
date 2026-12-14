@@ -410,10 +410,11 @@ void CanvasOverlayRenderer::drawMoveOverlay(
   const double scaleY = artboard.height / imageHeight;
   const QRectF artRect(artboard.x, artboard.y, artboard.width, artboard.height);
 
-  // 1. Live floating pixels (selected pixels being moved or Alt+Drag layer copy)
+  // 1. Live floating pixels (moving active layer, selected pixels, or Alt+Drag copy)
   if (!overlay.moveFloatingImage.isNull() && !overlay.moveFloatingRectImg.isEmpty()) {
     painter.save();
     painter.setClipRect(artRect);
+    painter.setOpacity(std::clamp(overlay.moveFloatingOpacity, 0.0, 1.0));
     painter.setRenderHint(QPainter::SmoothPixmapTransform, zoomScale < kPixelatedZoomThreshold);
     const QRectF dstRect(
         artboard.x + (overlay.moveFloatingRectImg.x() + overlay.moveDragOffsetImg.x()) * scaleX,
@@ -421,6 +422,20 @@ void CanvasOverlayRenderer::drawMoveOverlay(
         overlay.moveFloatingRectImg.width() * scaleX,
         overlay.moveFloatingRectImg.height() * scaleY);
     painter.drawImage(dstRect, overlay.moveFloatingImage);
+    painter.restore();
+  }
+
+  // 1b. Stationary upper layers above the active layer (so lower layers slide beneath upper layers)
+  if (!overlay.moveAboveImage.isNull() && !overlay.moveAboveRectImg.isEmpty()) {
+    painter.save();
+    painter.setClipRect(artRect);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, zoomScale < kPixelatedZoomThreshold);
+    const QRectF dstRect(
+        artboard.x + overlay.moveAboveRectImg.x() * scaleX,
+        artboard.y + overlay.moveAboveRectImg.y() * scaleY,
+        overlay.moveAboveRectImg.width() * scaleX,
+        overlay.moveAboveRectImg.height() * scaleY);
+    painter.drawImage(dstRect, overlay.moveAboveImage);
     painter.restore();
   }
 

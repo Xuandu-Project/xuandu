@@ -1,6 +1,10 @@
 #include "pages/painting-restoration/components/PaintingCanvas.h"
 
+#include <QAbstractSpinBox>
+#include <QApplication>
+#include <QComboBox>
 #include <QContextMenuEvent>
+#include <QCursor>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QEnterEvent>
@@ -8,16 +12,19 @@
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPixmap>
+#include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSizePolicy>
+#include <QTextEdit>
 #include <QTimer>
 #include <QUrl>
 #include <QWheelEvent>
@@ -74,6 +81,27 @@ QStringList extractLocalImagePaths(const QMimeData* mimeData) {
   return filterSupportedImagePaths(paths);
 }
 
+bool isTextEditingWidget(const QWidget* widget) {
+  if (!widget) {
+    return false;
+  }
+  if (qobject_cast<const QTextEdit*>(widget) || qobject_cast<const QPlainTextEdit*>(widget)) {
+    return true;
+  }
+  if (const auto* lineEdit = qobject_cast<const QLineEdit*>(widget)) {
+    // Numeric spinboxes never accept spaces as text, so hovering the canvas and holding Space
+    // should still pan immediately after adjusting a spinbox in the inspector.
+    if (qobject_cast<const QAbstractSpinBox*>(lineEdit->parentWidget()) != nullptr) {
+      return false;
+    }
+    return !lineEdit->isReadOnly();
+  }
+  if (const auto* combo = qobject_cast<const QComboBox*>(widget)) {
+    return combo->isEditable();
+  }
+  return false;
+}
+
 }  // namespace
 
 class PaintingCanvas::CursorOverlayWidget : public QWidget {
@@ -110,7 +138,8 @@ class PaintingCanvas::CursorOverlayWidget : public QWidget {
     const bool needSelTransform = !needColorRange && overlay_.selTransformActive;
     const bool needMove =
         !needColorRange && !needSelTransform &&
-        (overlay_.moveActive || !overlay_.moveFloatingImage.isNull());
+        (overlay_.moveActive || !overlay_.moveFloatingImage.isNull() ||
+         !overlay_.moveAboveImage.isNull());
     const bool needLasso =
         !needColorRange && !needSelTransform && (overlay_.lassoActive || overlay_.lassoDrawing);
     const bool needClone =
@@ -228,9 +257,17 @@ PaintingCanvas::PaintingCanvas(QWidget* parent)
   applyStyleSheet();
   layoutChildSurfaces();
   updateStatusOverlay();
+
+  if (qApp) {
+    qApp->installEventFilter(this);
+  }
 }
 
-PaintingCanvas::~PaintingCanvas() = default;
+PaintingCanvas::~PaintingCanvas() {
+  if (qApp) {
+    qApp->removeEventFilter(this);
+  }
+}
 
 void PaintingCanvas::initRenderBackend() {
   const GpuCapabilities caps = probeHardwareGpu();
@@ -645,13 +682,15 @@ QImage PaintingCanvas::buildCurrentTargetBaseImage() const {
   if (w <= 0 || h <= 0) {
     return {};
   }
-  if (surface_ && surface_->isTiled()) {
+  const auto& tgtSurf = targetSurface_ ? targetSurface_ : surface_;
+  const QPoint tgtOff = targetSurface_ ? targetLayerOffset_ : layerOffset_;
+  if (tgtSurf && tgtSurf->isTiled()) {
     if (static_cast<std::int64_t>(w) * h > memoryBudget().maxInMemoryCanvasPixels) {
       return {};
     }
     QImage base =
-        surface_->readRegion(QRect(0, 0, surface_->displayWidth(), surface_->displayHeight()));
-    if (layerOffset_.isNull() && base.width() == w && base.height() == h &&
+        tgtSurf->readRegion(QRect(0, 0, tgtSurf->displayWidth(), tgtSurf->displayHeight()));
+    if (tgtOff.isNull() && base.width() == w && base.height() == h &&
         committedFloatingImage_.isNull()) {
       return base;
     }
@@ -659,23 +698,23 @@ QImage PaintingCanvas::buildCurrentTargetBaseImage() const {
     aligned.fill(Qt::transparent);
     QPainter p(&aligned);
     p.setCompositionMode(QPainter::CompositionMode_SourceOver);
-    p.drawImage(layerOffset_, base);
+    p.drawImage(tgtOff, base);
     if (!committedFloatingImage_.isNull() && !committedFloatingRectImg_.isEmpty()) {
       p.drawImage(committedFloatingRectImg_.topLeft(), committedFloatingImage_);
     }
     return aligned;
   }
-  if (surface_ && surface_->isValid() && layerOffset_.isNull() &&
-      surface_->displayWidth() == w && surface_->displayHeight() == h &&
+  if (tgtSurf && tgtSurf->isValid() && tgtOff.isNull() &&
+      tgtSurf->displayWidth() == w && tgtSurf->displayHeight() == h &&
       committedFloatingImage_.isNull()) {
-    return surface_->fullImage();
+    return tgtSurf->fullImage();
   }
   QImage aligned(w, h, QImage::Format_ARGB32_Premultiplied);
   aligned.fill(Qt::transparent);
   QPainter p(&aligned);
   p.setCompositionMode(QPainter::CompositionMode_SourceOver);
-  if (surface_ && surface_->isValid()) {
-    p.drawImage(layerOffset_, surface_->fullImage());
+  if (tgtSurf && tgtSurf->isValid()) {
+    p.drawImage(tgtOff, tgtSurf->fullImage());
   }
   if (!committedFloatingImage_.isNull() && !committedFloatingRectImg_.isEmpty()) {
     p.drawImage(committedFloatingRectImg_.topLeft(), committedFloatingImage_);
@@ -684,8 +723,8 @@ QImage PaintingCanvas::buildCurrentTargetBaseImage() const {
 }
 
 PixelRegionReader PaintingCanvas::makeTargetRegionReader() const {
-  const auto surface = surface_;
-  const QPoint offset = layerOffset_;
+  const auto surface = targetSurface_ ? targetSurface_ : surface_;
+  const QPoint offset = targetSurface_ ? targetLayerOffset_ : layerOffset_;
   const QImage floatingImg = committedFloatingImage_;
   const QRect floatingRect = committedFloatingRectImg_;
   return [surface, offset, floatingImg, floatingRect](const QRect& canvasRect) -> QImage {
@@ -781,7 +820,7 @@ void PaintingCanvas::syncRenderView(bool interactiveMotion) {
         showUnderlay,
         cloneStampTool_->isStrokeActive());
     const QPointF gpuLayerOffset =
-        QPointF(layerOffset_) +
+        QPointF(activeRenderLayerOffset()) +
         (moveTool_->isLiveWholeLayerDrag() ? moveTool_->dragOffsetImg() : QPointF{});
     gpuSurface_->setActiveLayerOffset(gpuLayerOffset);
     gpuSurface_->setMarchingAntsState(
@@ -1014,26 +1053,27 @@ void PaintingCanvas::ensureViewportCache(
     const ArtboardRect& artboard,
     const QRectF& visibleArt,
     double dpr) {
+  const auto& renderSurface = activeRenderSurface();
   const int physW = std::max(1, static_cast<int>(std::lround(visibleArt.width() * dpr)));
   const int physH = std::max(1, static_cast<int>(std::lround(visibleArt.height() * dpr)));
   const QRectF artRect(artboard.x, artboard.y, artboard.width, artboard.height);
 
-  if (viewportCacheValid_ && cachedSurfacePtr_ == surface_.get() &&
+  if (viewportCacheValid_ && cachedSurfacePtr_ == renderSurface.get() &&
       cachedArtboardRect_ == artRect && cachedVisibleArt_ == visibleArt &&
       std::abs(cachedDpr_ - dpr) < 1e-6 && viewportCache_.width() == physW &&
       viewportCache_.height() == physH) {
     return;
   }
 
-  cachedSurfacePtr_ = surface_.get();
+  cachedSurfacePtr_ = renderSurface.get();
   cachedArtboardRect_ = artRect;
   cachedVisibleArt_ = visibleArt;
   cachedDpr_ = dpr;
   cachedMipIndex_ = 0;
 
-  if (surface_ && surface_->isValid()) {
-    cachedMipIndex_ = surface_->selectMipLevelIndex(artboard.width * dpr, artboard.height * dpr);
-    const QImage& mip = surface_->mipLevel(cachedMipIndex_);
+  if (renderSurface && renderSurface->isValid()) {
+    cachedMipIndex_ = renderSurface->selectMipLevelIndex(artboard.width * dpr, artboard.height * dpr);
+    const QImage& mip = renderSurface->mipLevel(cachedMipIndex_);
 
     const double srcX = (visibleArt.left() - artboard.x) / artboard.width * mip.width();
     const double srcY = (visibleArt.top() - artboard.y) / artboard.height * mip.height();
@@ -1177,7 +1217,8 @@ bool PaintingCanvas::anyOverlayToolActive() const {
 }
 
 void PaintingCanvas::setSurface(std::shared_ptr<const ImageSurface> surface, bool preserveCamera) {
-  if (surface_ == surface && blankWidth_ == 0 && blankHeight_ == 0 && preserveCamera) {
+  if (!movePreviewBaseActive_ && surface_ == surface && blankWidth_ == 0 && blankHeight_ == 0 &&
+      preserveCamera) {
     return;
   }
   const int prevW = displayWidth();
@@ -1196,6 +1237,9 @@ void PaintingCanvas::setSurface(std::shared_ptr<const ImageSurface> surface, boo
       surface->displayWidth() == nextCanvasW && surface->displayHeight() == nextCanvasH;
 
   surface_ = std::move(surface);
+  movePreviewBaseActive_ = false;
+  movePreviewBaseSurface_.reset();
+  movePreviewBaseOffset_ = {};
   blankWidth_ = 0;
   blankHeight_ = 0;
   cpuLastStreamLevel_ = -1;
@@ -1236,6 +1280,13 @@ void PaintingCanvas::setSurface(std::shared_ptr<const ImageSurface> surface, boo
   syncRenderView(false);
 }
 
+void PaintingCanvas::setTargetLayerSurface(
+    std::shared_ptr<const ImageSurface> targetSurface,
+    const QPoint& targetOffset) {
+  targetSurface_ = std::move(targetSurface);
+  targetLayerOffset_ = targetOffset;
+}
+
 void PaintingCanvas::setLayerGeometry(int canvasW, int canvasH, const QPoint& layerOffset) {
   const bool dimsChanged =
       (canvasOverrideWidth_ != canvasW || canvasOverrideHeight_ != canvasH);
@@ -1268,12 +1319,18 @@ void PaintingCanvas::setCommittedFloatingSelection(
 void PaintingCanvas::setBlankCanvas(int blankW, int blankH, bool preserveCamera) {
   const int clampedW = std::max(0, blankW);
   const int clampedH = std::max(0, blankH);
-  if (!surface_ && blankWidth_ == clampedW && blankHeight_ == clampedH && preserveCamera) {
+  if (!movePreviewBaseActive_ && !surface_ && blankWidth_ == clampedW &&
+      blankHeight_ == clampedH && preserveCamera) {
     return;
   }
   const int prevW = displayWidth();
   const int prevH = displayHeight();
   surface_.reset();
+  movePreviewBaseActive_ = false;
+  movePreviewBaseSurface_.reset();
+  movePreviewBaseOffset_ = {};
+  targetSurface_.reset();
+  targetLayerOffset_ = QPoint(0, 0);
   canvasOverrideWidth_ = 0;
   canvasOverrideHeight_ = 0;
   layerOffset_ = QPoint(0, 0);
@@ -1302,6 +1359,9 @@ void PaintingCanvas::setBlankCanvas(int blankW, int blankH, bool preserveCamera)
 
 void PaintingCanvas::clearCanvas() {
   surface_.reset();
+  movePreviewBaseActive_ = false;
+  movePreviewBaseSurface_.reset();
+  movePreviewBaseOffset_ = {};
   selectionMask_.reset();
   lassoTool_->cancel();
   moveTool_->cancel();
@@ -1435,6 +1495,88 @@ void PaintingCanvas::setMoveOptions(const MoveToolUiOptions& options) {
 void PaintingCanvas::setMoveContentBounds(const QRect& bounds) {
   moveTool_->setContentBounds(bounds);
 }
+void PaintingCanvas::setMoveDragLayersProvider(MoveDragLayersProvider provider) {
+  moveDragLayersProvider_ = std::move(provider);
+}
+
+MoveDragVisualLayers PaintingCanvas::prepareMoveDragLayers() const {
+  if (moveDragLayersProvider_) {
+    return moveDragLayersProvider_();
+  }
+  MoveDragVisualLayers fallback;
+  fallback.activeSurface = targetSurface_ ? targetSurface_ : surface_;
+  fallback.activeOffset = targetSurface_ ? targetLayerOffset_ : layerOffset_;
+  fallback.committedFloatingImage = committedFloatingImage_;
+  fallback.committedFloatingRectImg = committedFloatingRectImg_;
+  return fallback;
+}
+
+void PaintingCanvas::setMovePreviewBaseSurface(
+    std::shared_ptr<const ImageSurface> baseSurface,
+    const QPoint& baseOffset) {
+  movePreviewBaseActive_ = true;
+  movePreviewBaseSurface_ = std::move(baseSurface);
+  movePreviewBaseOffset_ = baseOffset;
+  cpuLastStreamLevel_ = -1;
+  cpuLastStreamTileRange_ = QRect();
+
+  if (gpuSurface_) {
+    if (movePreviewBaseSurface_ && movePreviewBaseSurface_->isValid()) {
+      gpuSurface_->setSurface(movePreviewBaseSurface_);
+      gpuSurface_->setActiveLayerOffset(QPointF(movePreviewBaseOffset_));
+    } else {
+      gpuSurface_->setBlankCanvas(displayWidth(), displayHeight());
+      gpuSurface_->setActiveLayerOffset({});
+    }
+  } else {
+    invalidateViewportCache();
+    update();
+  }
+}
+
+void PaintingCanvas::clearMovePreviewBaseSurface(bool restoreNow) {
+  if (!movePreviewBaseActive_) {
+    return;
+  }
+  movePreviewBaseActive_ = false;
+  movePreviewBaseSurface_.reset();
+  movePreviewBaseOffset_ = {};
+  cpuLastStreamLevel_ = -1;
+  cpuLastStreamTileRange_ = QRect();
+
+  if (!restoreNow) {
+    return;
+  }
+  if (gpuSurface_) {
+    if (surface_ && surface_->isValid()) {
+      gpuSurface_->setSurface(surface_);
+      gpuSurface_->setActiveLayerOffset(QPointF(layerOffset_));
+    } else if (blankWidth_ > 0 && blankHeight_ > 0) {
+      gpuSurface_->setBlankCanvas(blankWidth_, blankHeight_);
+      gpuSurface_->setActiveLayerOffset({});
+    } else {
+      gpuSurface_->clearCanvas();
+    }
+  } else {
+    invalidateViewportCache();
+    update();
+  }
+}
+
+QImage PaintingCanvas::applyDisplayColorLuts(const QImage& image) const {
+  const DisplayColorLut& displayLut = systemDisplayColorLut();
+  if ((!colorAdjustmentLut_.isValid() && !displayLut.isValid()) || image.isNull()) {
+    return image;
+  }
+  QImage copy = image.copy();
+  if (colorAdjustmentLut_.isValid()) {
+    colorAdjustmentLut_.applyToPremulImage(copy);
+  }
+  if (displayLut.isValid()) {
+    displayLut.applyToPremulImage(copy);
+  }
+  return copy;
+}
 
 void PaintingCanvas::setColorRangeSampling(bool active, ColorRangeEyedropperMode mode) {
   colorRangeTool_->setSampling(active, mode);
@@ -1564,40 +1706,31 @@ void PaintingCanvas::paintEvent(QPaintEvent* /*event*/) {
         drawLayerSlice(underlayImage_);
       }
 
+      const auto& renderSurf = activeRenderSurface();
+      const QPoint renderOff = activeRenderLayerOffset();
       const QPointF liveMoveOff =
           moveTool_->isLiveWholeLayerDrag() ? moveTool_->dragOffsetImg() : QPointF{};
-      const QPointF totalLayerOff = QPointF(layerOffset_) + liveMoveOff;
+      const QPointF totalLayerOff = QPointF(renderOff) + liveMoveOff;
       const bool nonStandardLayerRect =
-          surface_ && surface_->isValid() &&
+          renderSurf && renderSurf->isValid() &&
           (std::abs(totalLayerOff.x()) > 1e-4 || std::abs(totalLayerOff.y()) > 1e-4 ||
-           surface_->displayWidth() != imageW || surface_->displayHeight() != imageH);
+           renderSurf->displayWidth() != imageW || renderSurf->displayHeight() != imageH);
 
-      const DisplayColorLut& displayLut = systemDisplayColorLut();
       auto applyLutCopy = [&](const QImage& img) -> QImage {
-        if ((!colorAdjustmentLut_.isValid() && !displayLut.isValid()) || img.isNull()) {
-          return img;
-        }
-        QImage copy = img.copy();
-        if (colorAdjustmentLut_.isValid()) {
-          colorAdjustmentLut_.applyToPremulImage(copy);
-        }
-        if (displayLut.isValid()) {
-          displayLut.applyToPremulImage(copy);
-        }
-        return copy;
+        return applyDisplayColorLuts(img);
       };
 
-      if (surface_ && surface_->isValid() && surface_->isTiled()) {
-        auto pyramid = surface_->tiledPyramid();
+      if (renderSurf && renderSurf->isValid() && renderSurf->isTiled()) {
+        auto pyramid = renderSurf->tiledPyramid();
         const double sx = artboard.width / imageW;
         const double sy = artboard.height / imageH;
         const double layerVpX = artboard.x + totalLayerOff.x() * sx;
         const double layerVpY = artboard.y + totalLayerOff.y() * sy;
         const QRectF layerVp(
-            layerVpX, layerVpY, surface_->displayWidth() * sx, surface_->displayHeight() * sy);
+            layerVpX, layerVpY, renderSurf->displayWidth() * sx, renderSurf->displayHeight() * sy);
 
         const QImage& ovMip =
-            surface_->selectMipLevel(layerVp.width() * dpr, layerVp.height() * dpr);
+            renderSurf->selectMipLevel(layerVp.width() * dpr, layerVp.height() * dpr);
         painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
         painter.drawImage(layerVp, applyLutCopy(ovMip));
 
@@ -1607,8 +1740,8 @@ void PaintingCanvas::paintEvent(QPaintEvent* /*event*/) {
           const int desiredLevel =
               std::clamp(static_cast<int>(std::floor(-std::log2(effZoomPhys))), 0, ovLevel);
           if (desiredLevel < ovLevel) {
-            const double lw = static_cast<double>(surface_->displayWidth());
-            const double lh = static_cast<double>(surface_->displayHeight());
+            const double lw = static_cast<double>(renderSurf->displayWidth());
+            const double lh = static_cast<double>(renderSurf->displayHeight());
             const double visX0 = std::clamp((visibleArt.left() - layerVpX) / sx, 0.0, lw);
             const double visX1 = std::clamp((visibleArt.right() - layerVpX) / sx, 0.0, lw);
             const double visY0 = std::clamp((visibleArt.top() - layerVpY) / sy, 0.0, lh);
@@ -1649,7 +1782,7 @@ void PaintingCanvas::paintEvent(QPaintEvent* /*event*/) {
               for (int ty = ty0; ty <= ty1; ++ty) {
                 for (int tx = tx0; tx <= tx1; ++tx) {
                   const TileKey tKey{desiredLevel, tx, ty};
-                  const QImage tileImg = surface_->getTileCached(tKey);
+                  const QImage tileImg = renderSurf->getTileCached(tKey);
                   if (!tileImg.isNull()) {
                     const QRect r0 = pyramid->tileRectInLevel0(desiredLevel, tx, ty);
                     const QRectF tileVp(
@@ -1697,11 +1830,11 @@ void PaintingCanvas::paintEvent(QPaintEvent* /*event*/) {
         const QRectF layerVp(
             artboard.x + totalLayerOff.x() * sx,
             artboard.y + totalLayerOff.y() * sy,
-            surface_->displayWidth() * sx,
-            surface_->displayHeight() * sy);
+            renderSurf->displayWidth() * sx,
+            renderSurf->displayHeight() * sy);
         const QImage& img =
-            usePixelated ? surface_->fullImage()
-                         : surface_->selectMipLevel(layerVp.width() * dpr, layerVp.height() * dpr);
+            usePixelated ? renderSurf->fullImage()
+                         : renderSurf->selectMipLevel(layerVp.width() * dpr, layerVp.height() * dpr);
         painter.drawImage(layerVp, applyLutCopy(img));
       } else if (usePixelated) {
         if (cloneStampTool_->isStrokeActive()) {
@@ -1719,15 +1852,15 @@ void PaintingCanvas::paintEvent(QPaintEvent* /*event*/) {
             const QImage slice = applyLutCopy(cloneStampTool_->extractRegion(extractRect));
             painter.drawImage(visibleArt, slice, QRectF(srcX - rx0, srcY - ry0, srcW, srcH));
           }
-        } else if (surface_ && surface_->isValid()) {
-          drawLayerSlice(applyLutCopy(surface_->fullImage()));
+        } else if (renderSurf && renderSurf->isValid()) {
+          drawLayerSlice(applyLutCopy(renderSurf->fullImage()));
         }
       } else if (cpuInteractivePreview_ && !cloneStampTool_->isStrokeActive()) {
-        if (surface_ && surface_->isValid()) {
+        if (renderSurf && renderSurf->isValid()) {
           drawLayerSlice(
-              applyLutCopy(surface_->selectMipLevel(artboard.width * dpr, artboard.height * dpr)));
+              applyLutCopy(renderSurf->selectMipLevel(artboard.width * dpr, artboard.height * dpr)));
         }
-      } else if ((surface_ && surface_->isValid()) || cloneStampTool_->isStrokeActive()) {
+      } else if ((renderSurf && renderSurf->isValid()) || cloneStampTool_->isStrokeActive()) {
         ensureViewportCache(artboard, visibleArt, dpr);
         painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
         painter.drawImage(visibleArt.topLeft(), viewportCache_);
@@ -1790,7 +1923,8 @@ void PaintingCanvas::paintEvent(QPaintEvent* /*event*/) {
       CanvasOverlayRenderer::drawColorRangeOverlay(painter, artboard, overlay);
     } else {
       if (!overlay.selTransformActive &&
-          (overlay.moveActive || !overlay.moveFloatingImage.isNull())) {
+          (overlay.moveActive || !overlay.moveFloatingImage.isNull() ||
+           !overlay.moveAboveImage.isNull())) {
         CanvasOverlayRenderer::drawMoveOverlay(
             painter, artboard, camera_.scale, imageW, imageH, overlay);
       }
@@ -2062,11 +2196,9 @@ void PaintingCanvas::keyPressEvent(QKeyEvent* event) {
     }
   }
 
-  if (event->key() == Qt::Key_Space && !event->isAutoRepeat()) {
-    spaceHeld_ = true;
-    updateCursorShape();
-    if (cloneStampTool_->isActive() || lassoTool_->isActive() || spotHealingTool_->isActive()) {
-      syncCursorOverlayOnly();
+  if (event->key() == Qt::Key_Space) {
+    if (!event->isAutoRepeat()) {
+      setSpacePanHeld(true, event->modifiers());
     }
     event->accept();
     return;
@@ -2122,12 +2254,9 @@ void PaintingCanvas::keyReleaseEvent(QKeyEvent* event) {
     }
   }
 
-  if (event->key() == Qt::Key_Space && !event->isAutoRepeat()) {
-    spaceHeld_ = false;
-    panning_ = false;
-    updateCursorShape();
-    if (cloneStampTool_->isActive() || lassoTool_->isActive() || spotHealingTool_->isActive()) {
-      syncCursorOverlayOnly();
+  if (event->key() == Qt::Key_Space) {
+    if (!event->isAutoRepeat()) {
+      setSpacePanHeld(false, event->modifiers());
     }
     event->accept();
     return;
@@ -2136,16 +2265,140 @@ void PaintingCanvas::keyReleaseEvent(QKeyEvent* event) {
 }
 
 void PaintingCanvas::focusOutEvent(QFocusEvent* event) {
-  spaceHeld_ = false;
-  altHeld_ = false;
-  shiftHeld_ = false;
-  ctrlHeld_ = false;
-  panning_ = false;
-  updateCursorShape();
-  if (cloneStampTool_->isActive() || lassoTool_->isActive() || spotHealingTool_->isActive()) {
-    syncCursorOverlayOnly();
-  }
+  setSpacePanHeld(false, Qt::NoModifier);
   QFrame::focusOutEvent(event);
+}
+
+bool PaintingCanvas::isCursorOverViewport() const {
+  if (!isVisible() || !cursorInside_) {
+    return false;
+  }
+  if (statusOverlay_ && statusOverlay_->isVisible() && statusOverlay_->underMouse()) {
+    return false;
+  }
+  if ((hScrollBar_ && hScrollBar_->isVisible() && hScrollBar_->underMouse()) ||
+      (vScrollBar_ && vScrollBar_->isVisible() && vScrollBar_->underMouse())) {
+    return false;
+  }
+  const QRect viewportRect(0, 0, viewportWidth(), viewportHeight());
+  const QPoint pt = cursorPos_.toPoint();
+  if (statusOverlay_ && statusOverlay_->isVisible() &&
+      statusOverlay_->geometry().contains(pt)) {
+    return false;
+  }
+  return viewportRect.contains(pt);
+}
+
+void PaintingCanvas::setSpacePanHeld(bool held, Qt::KeyboardModifiers modifiers) {
+  const bool hadModifiers = altHeld_ || shiftHeld_ || ctrlHeld_;
+  altHeld_ = modifiers.testFlag(Qt::AltModifier);
+  shiftHeld_ = modifiers.testFlag(Qt::ShiftModifier);
+  ctrlHeld_ = modifiers.testFlag(Qt::ControlModifier);
+
+  if (held) {
+    if (!spaceHeld_) {
+      spaceHeld_ = true;
+      updateCursorShape();
+      if (cloneStampTool_->isActive() || lassoTool_->isActive() ||
+          spotHealingTool_->isActive()) {
+        syncCursorOverlayOnly();
+      }
+    }
+    return;
+  }
+
+  const bool wasPanning = panning_;
+  const bool wasSpaceHeld = spaceHeld_;
+  spaceHeld_ = false;
+  panning_ = false;
+  if (wasPanning) {
+    updateCursorShape();
+    syncRenderView(false);
+  } else {
+    updateCursorShape();
+    if ((wasSpaceHeld || hadModifiers) &&
+        (cloneStampTool_->isActive() || lassoTool_->isActive() ||
+         spotHealingTool_->isActive())) {
+      syncCursorOverlayOnly();
+    }
+  }
+}
+
+bool PaintingCanvas::eventFilter(QObject* watched, QEvent* event) {
+  const QEvent::Type type = event->type();
+  if (type == QEvent::ApplicationDeactivate ||
+      (type == QEvent::WindowDeactivate && watched == window())) {
+    if (spaceHeld_ || panning_ || altHeld_ || shiftHeld_ || ctrlHeld_) {
+      setSpacePanHeld(false, Qt::NoModifier);
+    }
+    return QFrame::eventFilter(watched, event);
+  }
+
+  if (type != QEvent::KeyPress && type != QEvent::KeyRelease) {
+    return QFrame::eventFilter(watched, event);
+  }
+
+  auto* watchedWidget = qobject_cast<QWidget*>(watched);
+  if (!watchedWidget || watchedWidget == this) {
+    return QFrame::eventFilter(watched, event);
+  }
+
+  auto* keyEvent = static_cast<QKeyEvent*>(event);
+  if (keyEvent->key() != Qt::Key_Space) {
+    return QFrame::eventFilter(watched, event);
+  }
+
+  if (type == QEvent::KeyRelease) {
+    if (!spaceHeld_) {
+      return QFrame::eventFilter(watched, event);
+    }
+    if (!keyEvent->isAutoRepeat()) {
+      setSpacePanHeld(false, keyEvent->modifiers());
+    }
+    keyEvent->accept();
+    return true;
+  }
+
+  // QEvent::KeyPress for Qt::Key_Space while another widget has keyboard focus
+  if (spaceHeld_) {
+    // Consume auto-repeat Space presses so the focused control does not trigger while panning
+    keyEvent->accept();
+    return true;
+  }
+
+  if (!hasContent() || !isVisible() || !isEnabled()) {
+    return QFrame::eventFilter(watched, event);
+  }
+  if (QApplication::activePopupWidget() != nullptr) {
+    return QFrame::eventFilter(watched, event);
+  }
+  QWidget* topWin = window();
+  if (!topWin) {
+    return QFrame::eventFilter(watched, event);
+  }
+  if (QWidget* activeModal = QApplication::activeModalWidget();
+      activeModal != nullptr && activeModal != topWin) {
+    return QFrame::eventFilter(watched, event);
+  }
+  QWidget* watchedWin = watchedWidget->window();
+  const bool sameWindowHierarchy =
+      (watchedWin == topWin) ||
+      (watchedWin && watchedWin->parentWidget() && watchedWin->parentWidget()->window() == topWin);
+  if (!sameWindowHierarchy) {
+    return QFrame::eventFilter(watched, event);
+  }
+  if (isTextEditingWidget(watchedWidget) || isTextEditingWidget(QApplication::focusWidget())) {
+    return QFrame::eventFilter(watched, event);
+  }
+  if (!isCursorOverViewport()) {
+    return QFrame::eventFilter(watched, event);
+  }
+
+  if (!keyEvent->isAutoRepeat()) {
+    setSpacePanHeld(true, keyEvent->modifiers());
+  }
+  keyEvent->accept();
+  return true;
 }
 
 void PaintingCanvas::dragEnterEvent(QDragEnterEvent* event) {

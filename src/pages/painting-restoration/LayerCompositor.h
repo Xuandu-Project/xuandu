@@ -51,6 +51,34 @@ QImage compositeRegion(
     const QRect& canvasRect,
     CloneSampleMode sampleMode);
 
+// Composites ALL visible groups & layers across the document (bottom -> top) within `canvasRect`,
+// honoring Photoshop group PassThrough vs isolated opacity/blendMode and per-layer visibility/opacity/blendMode.
+QImage compositeDocumentRegion(
+    const PaintingDocumentSnapshot& state,
+    const QRect& canvasRect);
+
+// Composites an ordered list of layers (bottom -> top) within `canvasRect` (for Merge Down / Merge Selected / Merge Group).
+QImage compositeOrderedLayersRegion(
+    const std::vector<const PaintingLayerRecord*>& orderedLayers,
+    const FloatingSelectionState* floating,
+    const QRect& canvasRect,
+    bool respectVisibility = true);
+
+// Builds the viewport display surface for the entire visible layer stack (0-copy fast path for single layer,
+// out-of-core derived TiledImagePyramid for multi-layer giant BigTIFFs, or standard in-memory composite).
+std::shared_ptr<const ImageSurface> buildCompositeDisplaySurface(
+    const PaintingDocumentSnapshot& state,
+    const PaintingLayerRecord* activeRef,
+    const QSize& canvasDisplaySize,
+    QPoint& outSurfaceOffset);
+
+// Renders a tight-bounded QImage covering all visible drawable layers in `state` within
+// `canvasDisplaySize` (clamped to overview resolution for giant canvases > maxInMemoryCanvasPixels).
+QImage compositeVisibleLayersTight(
+    const PaintingDocumentSnapshot& state,
+    const QSize& canvasDisplaySize,
+    QRect& outRectImg);
+
 }  // namespace compositor
 
 }  // namespace xuandu

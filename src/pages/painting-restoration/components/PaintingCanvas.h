@@ -56,6 +56,9 @@ class PaintingCanvas : public QFrame, private ICanvasToolHost {
   ~PaintingCanvas() override;
 
   void setSurface(std::shared_ptr<const ImageSurface> surface, bool preserveCamera = false);
+  void setTargetLayerSurface(
+      std::shared_ptr<const ImageSurface> targetSurface,
+      const QPoint& targetOffset = {});
   void setLayerGeometry(int canvasW, int canvasH, const QPoint& layerOffset);
   void setCommittedFloatingSelection(QImage floatingPixels, const QRect& floatingRectImg);
   void setBlankCanvas(int blankWidth, int blankHeight, bool preserveCamera = false);
@@ -106,6 +109,7 @@ class PaintingCanvas : public QFrame, private ICanvasToolHost {
   void setMoveActive(bool active);
   void setMoveOptions(const MoveToolUiOptions& options);
   void setMoveContentBounds(const QRect& bounds);
+  void setMoveDragLayersProvider(MoveDragLayersProvider provider);
 
   // Color Range live eyedropper & preview overlay controls
   void setColorRangeSampling(
@@ -162,6 +166,7 @@ class PaintingCanvas : public QFrame, private ICanvasToolHost {
   void focusOutEvent(QFocusEvent* event) override;
   void dragEnterEvent(QDragEnterEvent* event) override;
   void dropEvent(QDropEvent* event) override;
+  bool eventFilter(QObject* watched, QEvent* event) override;
 
  private:
   class CursorOverlayWidget;
@@ -175,10 +180,20 @@ class PaintingCanvas : public QFrame, private ICanvasToolHost {
   double zoomScale() const override { return camera_.scale; }
   QPointF viewportToImage(const QPointF& vpPos, const ArtboardRect& artboard) const override;
   QPoint layerOffset() const override { return layerOffset_; }
+  QPoint activeRenderLayerOffset() const override {
+    return movePreviewBaseActive_ ? movePreviewBaseOffset_ : layerOffset_;
+  }
   const QImage& committedFloatingImage() const override { return committedFloatingImage_; }
   const QRect& committedFloatingRectImg() const override { return committedFloatingRectImg_; }
   const QImage& cloneSourceImage() const override { return cloneSourceImage_; }
   const QImage& underlayImage() const override { return underlayImage_; }
+  MoveDragVisualLayers prepareMoveDragLayers() const override;
+  void setMovePreviewBaseSurface(
+      std::shared_ptr<const ImageSurface> baseSurface,
+      const QPoint& baseOffset) override;
+  void clearMovePreviewBaseSurface(bool restoreNow) override;
+  bool hasMovePreviewBaseSurface() const override { return movePreviewBaseActive_; }
+  QImage applyDisplayColorLuts(const QImage& image) const override;
   bool altHeld() const override { return altHeld_; }
   bool shiftHeld() const override { return shiftHeld_; }
   bool ctrlHeld() const override { return ctrlHeld_; }
@@ -255,6 +270,8 @@ class PaintingCanvas : public QFrame, private ICanvasToolHost {
   void handleVerticalScroll(int value);
   void updateMarchingAntsTimer();
   bool anyOverlayToolActive() const;
+  bool isCursorOverViewport() const;
+  void setSpacePanHeld(bool held, Qt::KeyboardModifiers modifiers);
 
   int viewportWidth() const;
   int viewportHeight() const;
@@ -263,8 +280,17 @@ class PaintingCanvas : public QFrame, private ICanvasToolHost {
   void invalidateViewportCache();
   void ensureViewportCache(const ArtboardRect& artboard, const QRectF& visibleArt, double dpr);
   void ensureCpuAntsOverlay(const ArtboardRect& artboard, const QRectF& visibleArt);
+  const std::shared_ptr<const ImageSurface>& activeRenderSurface() const {
+    return movePreviewBaseActive_ ? movePreviewBaseSurface_ : surface_;
+  }
 
   std::shared_ptr<const ImageSurface> surface_;
+  std::shared_ptr<const ImageSurface> targetSurface_;
+  QPoint targetLayerOffset_;
+  MoveDragLayersProvider moveDragLayersProvider_;
+  bool movePreviewBaseActive_ = false;
+  std::shared_ptr<const ImageSurface> movePreviewBaseSurface_;
+  QPoint movePreviewBaseOffset_;
   int canvasOverrideWidth_ = 0;
   int canvasOverrideHeight_ = 0;
   QPoint layerOffset_;

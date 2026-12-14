@@ -33,6 +33,29 @@ class LayerTrackPanel : public QFrame {
       int targetIndex);
   void layersDeleteRequested(const std::vector<QString>& layerIds);
   void duplicateLayersRequested();
+  void layerVisibilityToggled(const QString& layerId, bool visible);
+  void layerSoloRequested(const QString& layerId);
+  void layerLockToggled(const QString& layerId, bool locked);
+  void layerOpacityChanged(const QString& layerId, int opacity);
+  void layerBlendModeChanged(const QString& layerId, xuandu::LayerBlendMode mode);
+  void layerRenameRequested(const QString& layerId);
+  void layersArrangeRequested(xuandu::LayerArrangeAction action);
+  void groupSelectedLayersRequested();
+  void mergeDownOrSelectedRequested();
+  void mergeVisibleRequested();
+  void stampVisibleRequested();
+  void flattenImageRequested();
+  void groupVisibilityToggled(const QString& groupId, bool visible);
+  void groupLockToggled(const QString& groupId, bool locked);
+  void groupOpacityChanged(const QString& groupId, int opacity);
+  void groupBlendModeChanged(const QString& groupId, xuandu::LayerBlendMode mode);
+  void groupRenameRequested(const QString& groupId);
+  void groupMoveRequested(const QString& groupId, int targetIndex);
+  void groupCreateLayerRequested(const QString& groupId);
+  void groupDuplicateRequested(const QString& groupId);
+  void groupUngroupRequested(const QString& groupId);
+  void groupMergeRequested(const QString& groupId);
+  void groupDeleteRequested(const QString& groupId, bool deleteContents);
   void zoomInRequested();
   void zoomOutRequested();
 
@@ -56,6 +79,9 @@ class LayerTrackPanel : public QFrame {
   void updateTileSizes();
   std::vector<QString> resolveDragLayerIds(const QString& draggedLayerId) const;
   void showLayerContextMenu(const QString& layerId, const QPoint& globalPos);
+  void showGroupContextMenu(const QString& groupId, const QPoint& globalPos);
+  const TrackLayerUiItem* findLayerUi(const QString& layerId) const;
+  const TrackGroupUiItem* findGroupUi(const QString& groupId) const;
 
   std::vector<TrackGroupUiItem> groups_;
   std::vector<RowRefs> rowRefs_;
